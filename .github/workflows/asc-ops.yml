@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: revoke, status, wait-build, withdraw-and-attach, update-notes, list-certs, fix-age-rating, attach, export-notes, resubmit-162, bootstrap-dist-cert, or dev-profile
+        description: revoke, status, wait-build, withdraw-and-attach, update-notes, list-certs, fix-age-rating, attach, export-notes, resubmit-162, bootstrap-dist-cert, dev-profile, or dev-profiles-reuse
         required: true
         type: string
       cert_id:
@@ -51,6 +51,7 @@ jobs:
           DEV_UDID: ${{ inputs.udid }}
           DEV_BUNDLE_ID: ${{ inputs.bundle_id }}
           DEV_CSR_B64: ${{ inputs.csr_b64 }}
+          DEV_CERT_ID: ${{ inputs.command == 'dev-profiles-reuse' && inputs.cert_id || '' }}
         run: |
           set -euo pipefail
           cmd="${{ inputs.command }}"
@@ -86,6 +87,9 @@ jobs:
             dev-profile)
               ruby .github/scripts/dev_profile.rb "$RUNNER_TEMP/dev-profile"
               ;;
+            dev-profiles-reuse)
+              ruby .github/scripts/dev_profiles_reuse.rb "$RUNNER_TEMP/dev-profile"
+              ;;
             export-notes)
               mkdir -p "$RUNNER_TEMP/asc-report"
               ASC_REPORT_DIR="$RUNNER_TEMP/asc-report" ruby .github/scripts/asc_resubmit.rb export
@@ -100,7 +104,7 @@ jobs:
               ;;
           esac
       - name: Upload dev profile (public cert + profile only)
-        if: ${{ inputs.command == 'dev-profile' }}
+        if: ${{ inputs.command == 'dev-profile' || inputs.command == 'dev-profiles-reuse' }}
         uses: actions/upload-artifact@v4
         with:
           name: dev-profile
