@@ -351,18 +351,25 @@ begin
   File.write(File.join(out, "ids.txt"), lines.join("\n") + "\n")
 
   ipa_run = ENV["DEV_IPA_RUN_ID"].to_s.strip
-  unless ipa_run.empty?
+  ipa_url = ENV["DEV_IPA_URL"].to_s.strip
+  unless ipa_run.empty? && ipa_url.empty?
     die("The stored or new identity is missing a key, cannot sign.") if key.nil? || x509.nil?
-    repo = ENV["DEV_IPA_REPO"].to_s.strip
-    artifact = ENV["DEV_IPA_ARTIFACT"].to_s.strip
-    artifact = "SoundCaptions-unsigned-ipa" if artifact.empty?
-    die("DEV_IPA_REPO is required to download the unsigned IPA.") if repo.empty?
-    gh_token = ENV["GH_SECRETS_TOKEN"].to_s
-    die("GH_SECRETS_TOKEN is required to download the unsigned IPA.") if gh_token.empty?
     ipa_dir = File.join(work, "ipa")
     FileUtils.mkdir_p(ipa_dir)
-    ok = system({ "GH_TOKEN" => gh_token }, "gh", "run", "download", ipa_run, "--repo", repo, "--name", artifact, "--dir", ipa_dir)
-    die("Could not download artifact #{artifact} from #{repo} run #{ipa_run}.") unless ok
+    if !ipa_url.empty?
+      zip_path = File.join(ipa_dir, "ipa.zip")
+      die("Could not download the unsigned IPA.") unless system("curl", "-sSL", "-o", zip_path, ipa_url)
+      system("unzip", "-qo", zip_path, "-d", ipa_dir, err: File::NULL)
+    else
+      repo = ENV["DEV_IPA_REPO"].to_s.strip
+      artifact = ENV["DEV_IPA_ARTIFACT"].to_s.strip
+      artifact = "SoundCaptions-unsigned-ipa" if artifact.empty?
+      die("DEV_IPA_REPO is required to download the unsigned IPA.") if repo.empty?
+      gh_token = ENV["GH_SECRETS_TOKEN"].to_s
+      die("GH_SECRETS_TOKEN is required to download the unsigned IPA.") if gh_token.empty?
+      ok = system({ "GH_TOKEN" => gh_token }, "gh", "run", "download", ipa_run, "--repo", repo, "--name", artifact, "--dir", ipa_dir)
+      die("Could not download artifact #{artifact} from #{repo} run #{ipa_run}.") unless ok
+    end
     ipas = Dir[File.join(ipa_dir, "**", "*.ipa")]
     die("The downloaded artifact had no IPA.") if ipas.empty?
     key_pem = File.join(work, "sign.key")
