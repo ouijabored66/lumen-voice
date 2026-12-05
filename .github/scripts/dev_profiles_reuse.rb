@@ -1,7 +1,9 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
-# Registers devices and bundle ids and writes one development profile per bundle id,
-# reusing an EXISTING development certificate (never creates or revokes a cert).
+# Registers devices and bundle ids and writes one development profile per bundle id for the
+# STORED development cert (DEV_CERT_P12_*). Never creates or revokes a cert. With DEV_IPA_URL it
+# also signs that IPA, giving each nested app (e.g. Watch/*.app) its own profile and entitlements.
+# Output is public material plus the signed IPA. Never prints keys, passwords or tokens.
 # Output is public material only (cert DER, profile). Never prints keys or tokens.
 
 require "openssl"
@@ -9,6 +11,7 @@ require "json"
 require "net/http"
 require "base64"
 require "fileutils"
+require "shellwords"
 
 API = "https://api.appstoreconnect.apple.com".freeze
 
@@ -44,55 +47,144 @@ end
 
 def err(p) = (p.dig("errors", 0, "detail") || p.dig("errors", 0, "title") || "request failed")
 
+def shred(*paths)
+  paths.flatten.compact.each do |p|
+    next unless File.file?(p)
+    File.binwrite(p, "\0" * File.size(p)) rescue nil
+    File.delete(p) rescue nil
+  end
+end
+
+def plist_value(path, key)
+  out = IO.popen(["python3", "-c", "import plistlib,sys;print(plistlib.load(open(sys.argv[1],'rb')).get(sys.argv[2],''))", path, key], &:read)
+  out.to_s.strip
+end
+
+def profile_entitlements(prov, ent)
+  plist = "#{prov}.plist"
+  die("Could not decode a profile.") unless system("openssl", "smime", "-inform", "der", "-verify", "-noverify", "-in", prov, "-out", plist, err: File::NULL)
+  ok = system("python3", "-c", "import plistlib,sys;plistlib.dump(plistlib.load(open(sys.argv[1],'rb'))['Entitlements'],open(sys.argv[2],'wb'))", plist, ent)
+  File.delete(plist) rescue nil
+  die("Could not read profile entitlements.") unless ok
+end
+
+def rcodesign_bin(dir)
+  found = %w[/usr/local/bin/rcodesign /tmp/rcodesign].find { |p| File.executable?(p) }
+  return found if found
+  tgz = File.join(dir, "rcodesign.tgz")
+  url = "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz"
+  die("Could not download rcodesign.") unless system("curl", "-sSL", "-o", tgz, url) && system("tar", "-xzf", tgz, "-C", dir)
+  exe = Dir[File.join(dir, "apple-codesign-*/rcodesign")].first or die("rcodesign missing.")
+  File.chmod(0o755, exe)
+  exe
+end
+
 udids = ENV["DEV_UDID"].to_s.split(",").map(&:strip).reject(&:empty?)
 bundles = ENV["DEV_BUNDLE_ID"].to_s.split(",").map(&:strip).reject(&:empty?)
-cert_id = ENV["DEV_CERT_ID"].to_s.strip
+p12_b64 = ENV["DEV_CERT_P12_BASE64"].to_s
+p12_pw = ENV["DEV_CERT_P12_PASSWORD"].to_s
+ipa_url = ENV["DEV_IPA_URL"].to_s.strip
 out = ARGV[0] || "dev-out"
-die("udids, bundle ids, cert id required") if udids.empty? || bundles.empty? || cert_id.empty?
+die("udids and bundle ids required") if udids.empty? || bundles.empty?
+die("DEV_CERT_P12_BASE64 / DEV_CERT_P12_PASSWORD are not set. This command never creates a cert.") if p12_b64.empty? || p12_pw.empty?
 FileUtils.mkdir_p(out)
+work = File.join(File.dirname(File.expand_path(out)), "reuse-work")
+FileUtils.mkdir_p(work); File.chmod(0o700, work)
+sensitive = []
 $tok = token
 
-c, p = api("GET", "/v1/certificates/#{cert_id}")
-die("get cert #{c}: #{err(p)}") unless c == 200
-die("cert is not a development cert") unless %w[DEVELOPMENT IOS_DEVELOPMENT].include?(p.dig("data", "attributes", "certificateType"))
-puts "using dev cert id=#{cert_id} name=#{p.dig('data', 'attributes', 'name')}"
-
-dev_ids = udids.each_with_index.map do |udid, i|
-  c, p = api("GET", "/v1/devices", nil, { "filter[udid]" => udid, "limit" => "10" })
-  die("list devices #{c}: #{err(p)}") unless c == 200
-  dev = (p["data"] || []).find { |d| d.dig("attributes", "udid").to_s.casecmp?(udid) }
-  if dev
-    puts "device exists id=#{dev['id']} class=#{dev.dig('attributes', 'deviceClass')} status=#{dev.dig('attributes', 'status')}"
-  else
-    name = i.zero? ? "Dylan iPhone" : "Dylan Device #{i + 1}"
-    c, p = api("POST", "/v1/devices", { data: { type: "devices", attributes: { name: name, udid: udid, platform: "IOS" } } })
-    die("register device #{c}: #{err(p)}") unless [200, 201].include?(c)
-    dev = p["data"]; puts "device registered id=#{dev['id']} class=#{dev.dig('attributes', 'deviceClass')}"
+begin
+  p12 = begin
+    OpenSSL::PKCS12.new(Base64.decode64(p12_b64), p12_pw)
+  rescue OpenSSL::PKCS12::PKCS12Error
+    die("Could not open the stored dev p12.")
   end
-  dev["id"]
-end
+  die("The stored p12 has no certificate or key.") if p12.certificate.nil? || p12.key.nil?
+  x509 = p12.certificate
+  die("The stored dev cert has expired.") if x509.not_after < Time.now
 
-ids = ["cert=#{cert_id}"]
-bundles.each_with_index do |bundle, i|
-  c, p = api("GET", "/v1/bundleIds", nil, { "filter[identifier]" => bundle, "limit" => "50" })
-  die("list bundle ids #{c}: #{err(p)}") unless c == 200
-  bid = (p["data"] || []).find { |d| d.dig("attributes", "identifier") == bundle }
-  if bid
-    puts "bundle id exists #{bundle} id=#{bid['id']}"
-  else
-    c, p = api("POST", "/v1/bundleIds", { data: { type: "bundleIds", attributes: { identifier: bundle, name: "Sound Captions #{i.zero? ? '' : 'Watch '}#{bundle.tr('.', ' ')}".strip, platform: "IOS" } } })
-    die("register bundle id #{c}: #{err(p)}") unless [200, 201].include?(c)
-    bid = p["data"]; puts "bundle id registered #{bundle} id=#{bid['id']}"
+  cert = nil
+  c, p = api("GET", "/v1/certificates", nil, { "limit" => "200" })
+  die("list certs #{c}: #{err(p)}") unless c == 200
+  cert = (p["data"] || []).find { |d| Base64.decode64(d.dig("attributes", "certificateContent").to_s) == x509.to_der }
+  die("The stored dev cert is not in App Store Connect (revoked?).") unless cert
+  die("The stored cert is not a development cert.") unless cert.dig("attributes", "certificateType").to_s.include?("DEVELOPMENT")
+  cert_id = cert["id"]
+  puts "using stored dev cert id=#{cert_id} name=#{cert.dig('attributes', 'name')}"
+
+  dev_ids = udids.each_with_index.map do |udid, i|
+    c, p = api("GET", "/v1/devices", nil, { "filter[udid]" => udid, "limit" => "10" })
+    die("list devices #{c}: #{err(p)}") unless c == 200
+    dev = (p["data"] || []).find { |d| d.dig("attributes", "udid").to_s.casecmp?(udid) }
+    if dev
+      puts "device exists id=#{dev['id']} class=#{dev.dig('attributes', 'deviceClass')} status=#{dev.dig('attributes', 'status')}"
+    else
+      name = i.zero? ? "Dylan iPhone" : "Dylan Device #{i + 1}"
+      c, p = api("POST", "/v1/devices", { data: { type: "devices", attributes: { name: name, udid: udid, platform: "IOS" } } })
+      die("register device #{c}: #{err(p)}") unless [200, 201].include?(c)
+      dev = p["data"]; puts "device registered id=#{dev['id']}"
+    end
+    dev["id"]
   end
-  name = "SC Dev #{bundle.split('.').last} #{Time.now.utc.strftime('%Y%m%d%H%M')}"
-  c, p = api("POST", "/v1/profiles", { data: { type: "profiles", attributes: { name: name, profileType: "IOS_APP_DEVELOPMENT" },
-    relationships: { bundleId: { data: { type: "bundleIds", id: bid["id"] } },
-                     certificates: { data: [{ type: "certificates", id: cert_id }] },
-                     devices: { data: dev_ids.map { |d| { type: "devices", id: d } } } } } })
-  die("create profile #{bundle} #{c}: #{err(p)}") unless [200, 201].include?(c)
-  prof = p["data"]
-  puts "profile created #{bundle} id=#{prof['id']} name=#{name}"
-  File.binwrite(File.join(out, "#{bundle}.mobileprovision"), Base64.decode64(prof.dig("attributes", "profileContent")))
-  ids << "#{bundle}=#{prof['id']}"
+
+  ids = ["cert=#{cert_id}"]
+  profiles = {}
+  bundles.each do |bundle|
+    c, p = api("GET", "/v1/bundleIds", nil, { "filter[identifier]" => bundle, "limit" => "50" })
+    die("list bundle ids #{c}: #{err(p)}") unless c == 200
+    bid = (p["data"] || []).find { |d| d.dig("attributes", "identifier") == bundle }
+    unless bid
+      c, p = api("POST", "/v1/bundleIds", { data: { type: "bundleIds", attributes: { identifier: bundle, name: bundle.tr(".", " "), platform: "IOS" } } })
+      die("register bundle id #{c}: #{err(p)}") unless [200, 201].include?(c)
+      bid = p["data"]
+    end
+    name = "SC Dev #{bundle.split('.').last} #{Time.now.utc.strftime('%Y%m%d%H%M%S')}"
+    c, p = api("POST", "/v1/profiles", { data: { type: "profiles", attributes: { name: name, profileType: "IOS_APP_DEVELOPMENT" },
+      relationships: { bundleId: { data: { type: "bundleIds", id: bid["id"] } },
+                       certificates: { data: [{ type: "certificates", id: cert_id }] },
+                       devices: { data: dev_ids.map { |d| { type: "devices", id: d } } } } } })
+    die("create profile #{bundle} #{c}: #{err(p)}") unless [200, 201].include?(c)
+    path = File.join(out, "#{bundle}.mobileprovision")
+    File.binwrite(path, Base64.decode64(p.dig("data", "attributes", "profileContent")))
+    profiles[bundle] = path
+    puts "profile created #{bundle} id=#{p.dig('data', 'id')}"
+    ids << "#{bundle}=#{p.dig('data', 'id')}"
+  end
+  File.write(File.join(out, "ids.txt"), ids.join("\n") + "\n")
+
+  unless ipa_url.empty?
+    dl = File.join(work, "dl"); FileUtils.mkdir_p(dl)
+    zip = File.join(dl, "in.zip")
+    die("Could not download the unsigned IPA.") unless system("curl", "-sSL", "--fail", "-o", zip, ipa_url)
+    system("unzip", "-qo", zip, "-d", dl, err: File::NULL)
+    ipa = Dir[File.join(dl, "**", "*.ipa")].first || zip
+    stage = File.join(work, "stage"); FileUtils.rm_rf(stage); FileUtils.mkdir_p(stage)
+    die("Could not unzip the IPA.") unless system("unzip", "-qo", ipa, "-d", stage)
+    app = Dir[File.join(stage, "Payload", "*.app")].first or die("No app in the IPA.")
+    args = []
+    bundle_dirs = [app] + Dir[File.join(app, "{Watch,PlugIns}", "*.{app,appex}")]
+    bundle_dirs.each do |dir|
+      bid = plist_value(File.join(dir, "Info.plist"), "CFBundleIdentifier")
+      prov = profiles[bid] or die("No profile requested for nested bundle #{bid}.")
+      FileUtils.cp(prov, File.join(dir, "embedded.mobileprovision"))
+      ent = File.join(work, "#{bid}.ent.plist")
+      profile_entitlements(prov, ent)
+      scope = dir == app ? "main" : dir.delete_prefix(app + "/")
+      args += ["-e", "#{scope}:#{ent}"]
+      puts "will sign #{scope} as #{bid}"
+    end
+    key_pem = File.join(work, "k.pem"); cert_pem = File.join(work, "c.pem")
+    old = File.umask(0o077)
+    File.write(key_pem, p12.key.to_pem); File.write(cert_pem, x509.to_pem)
+    File.umask(old)
+    sensitive.push(key_pem, cert_pem)
+    ok = system(rcodesign_bin(work), "sign", "--timestamp-url", "none", "--pem-file", key_pem, "--pem-file", cert_pem, *args, app, out: File::NULL)
+    shred(key_pem, cert_pem)
+    die("Could not sign the app.") unless ok
+    dest = File.join(out, "SoundCaptions-dev.ipa")
+    die("Could not zip the signed IPA.") unless system("bash", "-c", "cd #{Shellwords.escape(stage)} && zip -qr #{Shellwords.escape(dest)} Payload")
+    puts "signed IPA written (#{File.size(dest)} bytes), version #{plist_value(File.join(app, 'Info.plist'), 'CFBundleVersion')}"
+  end
+ensure
+  shred(*sensitive)
 end
-File.write(File.join(out, "ids.txt"), ids.join("\n") + "\n")

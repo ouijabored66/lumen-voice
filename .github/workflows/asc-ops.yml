@@ -68,9 +68,8 @@ jobs:
           DEV_UDID: ${{ inputs.udid }}
           DEV_BUNDLE_ID: ${{ inputs.bundle_id }}
           DEV_CSR_B64: ${{ inputs.csr_b64 }}
-          DEV_CERT_ID: ${{ inputs.command == 'dev-profiles-reuse' && inputs.cert_id || '' }}
-          DEV_CERT_P12_BASE64: ${{ inputs.command == 'dev-profile' && secrets.DEV_CERT_P12_BASE64 || '' }}
-          DEV_CERT_P12_PASSWORD: ${{ inputs.command == 'dev-profile' && secrets.DEV_CERT_P12_PASSWORD || '' }}
+          DEV_CERT_P12_BASE64: ${{ (inputs.command == 'dev-profile' || inputs.command == 'dev-profiles-reuse') && secrets.DEV_CERT_P12_BASE64 || '' }}
+          DEV_CERT_P12_PASSWORD: ${{ (inputs.command == 'dev-profile' || inputs.command == 'dev-profiles-reuse') && secrets.DEV_CERT_P12_PASSWORD || '' }}
           DEV_IPA_REPO: ${{ inputs.ipa_repo }}
           DEV_IPA_RUN_ID: ${{ inputs.ipa_run_id }}
           DEV_IPA_ARTIFACT: ${{ inputs.ipa_artifact }}
@@ -112,6 +111,7 @@ jobs:
               ruby .github/scripts/dev_profile.rb "$RUNNER_TEMP/dev-profile"
               ;;
             dev-profiles-reuse)
+              umask 077
               ruby .github/scripts/dev_profiles_reuse.rb "$RUNNER_TEMP/dev-profile"
               ;;
             export-notes)
