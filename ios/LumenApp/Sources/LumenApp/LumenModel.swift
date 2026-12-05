@@ -80,6 +80,11 @@ final class LumenModel: ObservableObject {
     @Published var assistantChat: Bool = UserDefaults.standard.bool(forKey: "assistant.chat") {
         didSet { UserDefaults.standard.set(assistantChat, forKey: "assistant.chat") }
     }
+    /// Gold dot on the Assistant pill. A reachable inbox sets it; a failed check clears it.
+    @Published private(set) var assistantInboxOnline: Bool = UserDefaults.standard.bool(forKey: "assistant.inboxOnline") {
+        didSet { UserDefaults.standard.set(assistantInboxOnline, forKey: "assistant.inboxOnline") }
+    }
+    @Published var assistantInboxNote = ""
     @Published private(set) var assistantKeySaved = false
     @Published private(set) var assistantKeySuffix = ""
     @Published var assistantWebhookNote = ""
@@ -125,6 +130,8 @@ final class LumenModel: ObservableObject {
     var assistantReplyId: String { replyId }
     private var inboxTask: Task<Void, Never>?
     private var inboxFastUntil = Date.distantPast
+    private var inboxProbe = 0
+    private var probedInbox = ""
 
     var connectionMode: String {
         if linkChoice == "provider" || linkChoice == "server" || linkChoice == "custom" { return linkChoice }
@@ -370,6 +377,31 @@ final class LumenModel: ObservableObject {
         refreshInboxPolling()
     }
 
+    /// The inbox field saved a new value. An empty address turns the light off. A complete address is checked at once.
+    func noteInboxURL() {
+        inboxProbe += 1
+        let trimmed = assistantInboxURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            probedInbox = ""
+            setInboxOnline(false)
+            assistantInboxNote = ""
+            refreshInboxPolling()
+            return
+        }
+        refreshInboxPolling()
+        guard Self.inboxReady(trimmed), trimmed != probedInbox else { return }
+        probedInbox = trimmed
+        let token = inboxProbe
+        Task { await self.applyInboxProbe(token, report: false) }
+    }
+
+    func testInbox() async {
+        inboxProbe += 1
+        let token = inboxProbe
+        assistantInboxNote = "Checking…"
+        await applyInboxProbe(token, report: true)
+    }
+
     func testAssistantWebhook(draft: String) async {
         let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !typed.isEmpty { assistantKey = typed }
@@ -421,17 +453,32 @@ final class LumenModel: ObservableObject {
     }
 
     private func pollInbox() async {
-        guard let url = AssistantWebhook.repliesURL(inbox: assistantInboxURL, replyId: replyId, after: assistantLastSeen) else { return }
-        var request = URLRequest(url: url, timeoutInterval: 10)
-        request.httpMethod = "GET"
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200...299).contains(code) else { return }
-            showReplies(AssistantWebhook.replies(from: data))
-        } catch {
-            return
+        await applyInboxProbe(inboxProbe, report: false)
+    }
+
+    private func applyInboxProbe(_ token: Int, report: Bool) async {
+        let outcome = await AssistantWebhook.fetchReplies(inbox: assistantInboxURL, replyId: replyId, after: assistantLastSeen)
+        guard token == inboxProbe else { return }
+        switch outcome {
+        case .online(let rows):
+            setInboxOnline(true)
+            showReplies(rows)
+            if report { assistantInboxNote = "Inbox is reachable." }
+        case .offline(let reason):
+            setInboxOnline(false)
+            if report { assistantInboxNote = reason }
         }
+    }
+
+    private func setInboxOnline(_ on: Bool) {
+        if assistantInboxOnline != on { assistantInboxOnline = on }
+    }
+
+    /// A host with a dot, or localhost, is complete enough to ask.
+    private static func inboxReady(_ raw: String) -> Bool {
+        guard let url = AssistantWebhook.repliesURL(inbox: raw, replyId: "0", after: 0),
+              let host = url.host?.lowercased() else { return false }
+        return host == "localhost" || host.contains(".")
     }
 
     private func showReplies(_ rows: [(id: Int, text: String)]) {
@@ -654,6 +701,9 @@ final class LumenModel: ObservableObject {
                 let wait: UInt64 = (self?.active == nil) ? 20 : 60
                 try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
             }
+        }
+        if assistantInboxURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            setInboxOnline(false)
         }
         startInboxLoop()
     }

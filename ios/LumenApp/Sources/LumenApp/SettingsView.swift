@@ -10,6 +10,7 @@ struct SettingsView: View {
     @State private var senderDraft = ""
     @State private var checking = false
     @State private var probing = false
+    @State private var checkingInbox = false
 
     var body: some View {
         NavigationStack {
@@ -180,11 +181,27 @@ struct SettingsView: View {
                             .font(.footnote)
                             .foregroundStyle(model.assistantWebhookNote == "Connection works." || model.assistantWebhookNote == "Sender key saved." || model.assistantWebhookNote == "Checking…" ? Theme.accent : Color.red)
                     }
-                    TextField("Reply inbox URL", text: $model.assistantInboxURL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        .onChange(of: model.assistantInboxURL) { _, _ in model.refreshInboxPolling() }
+                    HStack {
+                        TextField("Reply inbox URL", text: $model.assistantInboxURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .onSubmit { Task { await model.testInbox() } }
+                            .onChange(of: model.assistantInboxURL) { _, _ in model.noteInboxURL() }
+                        Button("Test inbox") {
+                            checkingInbox = true
+                            Task {
+                                await model.testInbox()
+                                checkingInbox = false
+                            }
+                        }
+                        .disabled(checkingInbox)
+                    }
+                    if !model.assistantInboxNote.isEmpty {
+                        Text(model.assistantInboxNote)
+                            .font(.footnote)
+                            .foregroundStyle(model.assistantInboxNote == "Inbox is reachable." || model.assistantInboxNote == "Checking…" ? Theme.accent : Color.red)
+                    }
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Reply id")
@@ -202,7 +219,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Send to Assistant")
                 } footer: {
-                    Text("Posts what you said to your Grok Bot. Leave the reply inbox empty to skip answers. When it is set, new replies show up here as Assistant and are spoken with the iPhone voice. The sender key and reply id stay in the Keychain on this iPhone.")
+                    Text("Posts what you said to your Grok Bot. Leave the reply inbox empty to skip answers. A reachable inbox turns the Assistant light gold. New replies show up here as Assistant and are spoken with the iPhone voice. The sender key and reply id stay in the Keychain on this iPhone.")
                 }
 
                 Section {

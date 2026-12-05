@@ -308,6 +308,33 @@ enum AssistantWebhook {
         return parts.url
     }
 
+    enum InboxFetch {
+        case online([(id: Int, text: String)])
+        case offline(String)
+    }
+
+    /// GET the inbox. A 2xx body that parses as JSON counts as reachable.
+    static func fetchReplies(inbox: String, replyId: String, after: Int) async -> InboxFetch {
+        let trimmed = inbox.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .offline("Enter a reply inbox URL.") }
+        guard let url = repliesURL(inbox: trimmed, replyId: replyId, after: after) else {
+            return .offline("The inbox address needs to start with http or https.")
+        }
+        var request = URLRequest(url: url, timeoutInterval: 10)
+        request.httpMethod = "GET"
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(code) else { return .offline("The inbox returned \(code).") }
+            guard (try? JSONSerialization.jsonObject(with: data)) != nil else {
+                return .offline("The inbox didn't return JSON.")
+            }
+            return .online(replies(from: data))
+        } catch {
+            return .offline("Couldn't reach the inbox.")
+        }
+    }
+
     static func replies(from data: Data) -> [(id: Int, text: String)] {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rows = obj["replies"] as? [[String: Any]] else { return [] }

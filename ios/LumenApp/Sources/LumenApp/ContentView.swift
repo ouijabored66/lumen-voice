@@ -82,11 +82,11 @@ struct ContentView: View {
                         ServerOSIndicators(os: model.litServerOS)
                     }
                     Button { model.setAssistantChat(!model.assistantChat) } label: {
-                        ServerPill(label: "Assistant", online: model.assistantChat, inUse: model.assistantChat)
+                        ServerPill(label: "Assistant", online: model.assistantInboxOnline, inUse: model.assistantChat)
                     }
                     .buttonStyle(.plain)
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(model.assistantChat ? "Assistant, selected" : "Assistant")
+                    .accessibilityLabel(assistantPillLabel)
                     .accessibilityAddTraits(.isButton)
                 }
             }
@@ -119,6 +119,13 @@ struct ContentView: View {
             .contentTransition(.opacity)
             .animation(.easeInOut, value: model.state)
             .padding(.bottom, 6)
+    }
+
+    private var assistantPillLabel: String {
+        var parts = ["Assistant"]
+        if model.assistantInboxOnline { parts.append("reachable") }
+        if model.assistantChat { parts.append("selected") }
+        return parts.joined(separator: ", ")
     }
 
     private var statusText: String {
