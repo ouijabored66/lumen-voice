@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: revoke, status, wait-build, withdraw-and-attach, update-notes, list-certs, fix-age-rating, attach, export-notes, or resubmit-162
+        description: revoke, status, wait-build, withdraw-and-attach, update-notes, list-certs, fix-age-rating, attach, export-notes, resubmit-162, or bootstrap-dist-cert
         required: true
         type: string
       cert_id:
@@ -33,6 +33,9 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
           REVIEW_NOTES_BODY: ${{ secrets.REVIEW_NOTES_BODY }}
+          GH_SECRETS_TOKEN: ${{ inputs.command == 'bootstrap-dist-cert' && secrets.GH_SECRETS_TOKEN || '' }}
+          DIST_CERT_P12_BASE64: ${{ inputs.command == 'bootstrap-dist-cert' && secrets.DIST_CERT_P12_BASE64 || '' }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           cmd="${{ inputs.command }}"
@@ -60,6 +63,10 @@ jobs:
               ;;
             attach)
               ruby .github/scripts/asc_ops.rb attach "${{ inputs.version }}" "${{ inputs.build }}"
+              ;;
+            bootstrap-dist-cert)
+              umask 077
+              ruby .github/scripts/app_store_signing.rb bootstrap "$RUNNER_TEMP/bootstrap"
               ;;
             export-notes)
               mkdir -p "$RUNNER_TEMP/asc-report"
