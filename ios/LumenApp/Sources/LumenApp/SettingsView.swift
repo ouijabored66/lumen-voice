@@ -7,7 +7,10 @@ struct SettingsView: View {
     @State private var urls: [ServerID: String] = [:]
     @State private var drafts: [ServerID: String] = [:]
     @State private var providerDraft = ""
+    @State private var senderDraft = ""
     @State private var checking = false
+    @State private var probing = false
+    @State private var checkingInbox = false
 
     var body: some View {
         NavigationStack {
@@ -60,6 +63,16 @@ struct SettingsView: View {
                                 Button("Clear", role: .destructive) { model.clearProviderKey() }
                             }
                         }
+                        if GrokModelUI.shown(kind: model.providerKind, draft: providerDraft) {
+                            Picker("Model", selection: GrokModelUI.selection(model)) {
+                                ForEach(GrokModelUI.choices(model.grokModel), id: \.self) { name in
+                                    Text(name).tag(name)
+                                }
+                            }
+                            TextField("Model id", text: $model.grokModel, prompt: Text(AIProvider.defaultGrokModel))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        }
                         providerStatus
                         Button {
                             let typed = providerDraft
@@ -76,7 +89,7 @@ struct SettingsView: View {
                     } header: {
                         Text("API Key")
                     } footer: {
-                        Text("Detected from the key: Grok, Claude, Gemini, Groq, or OpenRouter. It is stored only in the Keychain on this iPhone, and the screen shows the last four characters.")
+                        Text("Detected from the key: Grok, Claude, Gemini, Groq, or OpenRouter. It is stored only in the Keychain on this iPhone, and the screen shows the last four characters. For Grok, pick a model or type one. A blank model uses grok-4.7.")
                     }
                 } else {
                     ForEach(ServerID.allCases) { s in
@@ -126,6 +139,113 @@ struct SettingsView: View {
                     } footer: {
                         Text("Away from home, use Tailscale or another HTTPS address. The token stays in the Keychain on this iPhone.")
                     }
+                }
+
+                Section {
+                    Picker("Agent", selection: $model.agentPreset) {
+                        Text("Grok Bot").tag("grok")
+                        Text("Custom").tag("custom")
+                    }
+                    if model.usesGrokAgent {
+                        TextField("Webhook URL", text: $model.assistantWebhookURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                    } else {
+                        TextField("Display name", text: $model.agentDisplayName)
+                        TextField("Webhook URL", text: $model.customWebhook)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                        TextField("Auth header name", text: $model.agentAuthHeader)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("Auth header value", text: $senderDraft)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .privacySensitive()
+                        Button("Save header") {
+                            model.saveAgentAuth(senderDraft)
+                            if !model.assistantKeySuffix.isEmpty || model.agentAuthHeader.isEmpty { senderDraft = "" }
+                        }
+                    }
+                    if model.usesGrokAgent {
+                    SecureField("Sender key", text: $senderDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .textContentType(nil)
+                        .privacySensitive()
+                    if model.assistantKeySaved {
+                        HStack {
+                            Text(model.assistantKeySuffix.isEmpty ? "Saved" : "Saved · ••••\(model.assistantKeySuffix)")
+                                .foregroundStyle(.secondary)
+                                .privacySensitive()
+                            Spacer()
+                            Button("Clear", role: .destructive) { model.clearAssistantKey() }
+                        }
+                    }
+                    Button("Save key") {
+                        model.saveAssistantKey(senderDraft)
+                        if model.assistantKeySaved { senderDraft = "" }
+                    }
+                    Button {
+                        let typed = senderDraft
+                        probing = true
+                        Task {
+                            await model.testAssistantWebhook(draft: typed)
+                            if model.assistantKeySaved { senderDraft = "" }
+                            probing = false
+                        }
+                    } label: {
+                        HStack { Text("Test connection"); Spacer(); if probing { ProgressView() } }
+                    }
+                    .disabled(probing)
+                    if !model.assistantWebhookNote.isEmpty {
+                        Text(model.assistantWebhookNote)
+                            .font(.footnote)
+                            .foregroundStyle(model.assistantWebhookNote == "Connection works." || model.assistantWebhookNote == "Sender key saved." || model.assistantWebhookNote == "Header value saved." || model.assistantWebhookNote == "Checking…" ? Theme.accent : Color.red)
+                    }
+                    }
+                    HStack {
+                        TextField("Reply inbox URL", text: model.usesGrokAgent ? $model.assistantInboxURL : $model.customInbox)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .onSubmit { Task { await model.testInbox() } }
+                            .onChange(of: model.assistantInboxURL) { _, _ in model.noteInboxURL() }
+                            .onChange(of: model.customInbox) { _, _ in model.noteInboxURL() }
+                        Button("Test inbox") {
+                            checkingInbox = true
+                            Task {
+                                await model.testInbox()
+                                checkingInbox = false
+                            }
+                        }
+                        .disabled(checkingInbox)
+                    }
+                    if !model.assistantInboxNote.isEmpty {
+                        Text(model.assistantInboxNote)
+                            .font(.footnote)
+                            .foregroundStyle(model.assistantInboxNote == "Inbox is reachable." || model.assistantInboxNote == "Checking…" ? Theme.accent : Color.red)
+                    }
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Reply id")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text(model.assistantReplyId)
+                                .font(.caption.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
+                        Spacer()
+                        Button("Copy") { model.copyAssistantReplyId() }
+                    }
+                } header: {
+                    Text("Agent")
+                } footer: {
+                    Text("Grok Bot keeps the webhook and sender key you already saved. Custom is any agent that accepts the same JSON. A sync reply in the POST body is spoken immediately. The inbox is optional. Keys and the reply id stay in the Keychain on this iPhone.")
                 }
 
                 Section {
@@ -212,6 +332,8 @@ struct SettingsView: View {
         case .rejected: Text("That API key was rejected.").foregroundStyle(.red)
         case .unrecognized: UseCustomKeyOffer(draft: providerDraft) { providerDraft = "" }
         case .unreachable: Text("Can't reach the provider. Check your connection and try again.").foregroundStyle(.red)
+        case .missing: Text("Enter an API key, then tap Save and connect.").foregroundStyle(.red)
+        case .unknownModel: Text("That model was not found. Check the model name.").foregroundStyle(.red)
         }
     }
 
@@ -247,5 +369,27 @@ struct SettingsView: View {
         AVSpeechSynthesisVoice.speechVoices()
             .filter { $0.language.hasPrefix("en") }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+}
+
+/// Shown for an xAI key. Pick one of the current models, or type another id.
+enum GrokModelUI {
+    static func shown(kind: String, draft: String) -> Bool {
+        if let found = AIProvider.detect(draft) { return found == .grok }
+        return kind == "grok"
+    }
+
+    static func choices(_ current: String) -> [String] {
+        var list = AIProvider.grokModelChoices
+        let name = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty && !list.contains(name) { list.append(name) }
+        return list
+    }
+
+    static func selection(_ model: LumenModel) -> Binding<String> {
+        Binding(get: {
+            let current = model.grokModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            return current.isEmpty ? AIProvider.defaultGrokModel : current
+        }, set: { model.grokModel = $0 })
     }
 }

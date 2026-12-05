@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-/// Stores the one provider key and the own-server token in the iOS Keychain.
+/// Stores the provider key, the own-server token, and the assistant sender key in the iOS Keychain.
 enum Keychain {
     private static let service = "com.example.lumen"
 

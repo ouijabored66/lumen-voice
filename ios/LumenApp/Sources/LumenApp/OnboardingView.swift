@@ -10,8 +10,9 @@ struct OnboardingView: View {
     @State private var urls: [ServerID: String] = [:]
     @State private var drafts: [ServerID: String] = [:]
     @State private var busy = false
+    @State private var assistantInboxDraft = ""
 
-    private enum Choice { case provider, server, custom }
+    private enum Choice { case provider, server, custom, assistant }
 
     var body: some View {
         NavigationStack {
@@ -28,10 +29,12 @@ struct OnboardingView: View {
                         choiceButton("Use your API key", "Grok, Claude, Gemini, Groq, or OpenRouter. The key stays in the iPhone Keychain.", .provider)
                         choiceButton("Run your own server", "A URL and token from python3 desktop/server.py. The provider key stays on that computer.", .server)
                         choiceButton("Cloud / custom provider", "A local or cloud chat address. Auto tries the local URL first.", .custom)
+                        choiceButton("Connect an agent", "Grok Bot, or any webhook that speaks the same JSON. A reply inbox is optional.", .assistant)
                         ServerOSIndicators(os: model.litServerOS)
                         if choice == .provider { providerForm }
                         if choice == .server { serverForm }
                         if choice == .custom { customForm }
+                        if choice == .assistant { assistantForm }
                     }
                     .padding(22)
                 }
@@ -66,6 +69,18 @@ struct OnboardingView: View {
         VStack(alignment: .leading, spacing: 12) {
             SecretEntry(title: "API Key", saved: model.providerKeySaved, suffix: model.providerKeySuffix,
                         draft: $providerDraft) { model.clearProviderKey() }
+            if GrokModelUI.shown(kind: model.providerKind, draft: providerDraft) {
+                Picker("Model", selection: GrokModelUI.selection(model)) {
+                    ForEach(GrokModelUI.choices(model.grokModel), id: \.self) { name in
+                        Text(name).tag(name)
+                    }
+                }
+                TextField("Model id", text: $model.grokModel, prompt: Text(AIProvider.defaultGrokModel))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(10)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
             statusBlock
             Button {
                 let typed = providerDraft
@@ -126,6 +141,62 @@ struct OnboardingView: View {
         }
     }
 
+    private var assistantForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Picker("Agent", selection: $model.agentPreset) {
+                Text("Grok Bot").tag("grok")
+                Text("Custom").tag("custom")
+            }
+            Text(model.usesGrokAgent
+                 ? "Grok Bot uses the webhook and sender key. The reply inbox is optional. No model API key is required for this choice."
+                 : "Custom posts the same JSON to your webhook. If the POST body contains reply, Lumen speaks it and the inbox can stay empty.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            if !model.usesGrokAgent {
+                TextField("Display name", text: $model.agentDisplayName)
+                    .padding(10)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                TextField("Webhook URL", text: $model.customWebhook)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .padding(10)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            TextField("Reply inbox URL", text: $assistantInboxDraft)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .padding(10)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            if !model.assistantInboxNote.isEmpty {
+                Text(model.assistantInboxNote)
+                    .font(.footnote)
+                    .foregroundStyle(model.assistantInboxNote == "Inbox is reachable." ? Theme.accent : Color.red)
+            }
+            Button {
+                let typed = assistantInboxDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                busy = true
+                Task {
+                    if model.usesGrokAgent { model.assistantInboxURL = typed }
+                    else { model.customInbox = typed }
+                    model.setAssistantChat(true)
+                    if typed.isEmpty {
+                        model.noteInboxURL()
+                    } else {
+                        await model.testInbox()
+                    }
+                    busy = false
+                    onDone()
+                }
+            } label: {
+                HStack { Text("Continue"); Spacer(); if busy { ProgressView() } }
+            }
+            .disabled(busy)
+        }
+        .onAppear { assistantInboxDraft = model.activeInbox }
+    }
+
     private var customForm: some View {
         VStack(alignment: .leading, spacing: 12) {
             CustomProviderSettings()
@@ -151,6 +222,8 @@ struct OnboardingView: View {
                 choice = .custom
             }
         case .unreachable: Text("Can't reach the provider. Check your connection and try again.").font(.footnote).foregroundStyle(.red)
+        case .missing: Text("Enter an API key, then tap Save and connect.").font(.footnote).foregroundStyle(.red)
+        case .unknownModel: Text("That model was not found. Check the model name in Settings.").font(.footnote).foregroundStyle(.red)
         }
     }
 

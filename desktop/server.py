@@ -42,7 +42,7 @@ class _Flight:
 INFLIGHT: dict[str, _Flight] = {}
 
 PROVIDERS = {
-    "grok": ("Grok", "https://api.x.ai/v1/chat/completions", "grok-4"),
+    "grok": ("Grok", "https://api.x.ai/v1/chat/completions", "grok-4.7"),
     "claude": ("Claude", "https://api.anthropic.com/v1/messages", "claude-sonnet-4-5"),
     "gemini": (
         "Gemini",

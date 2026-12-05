@@ -64,7 +64,7 @@ struct ContentView: View {
     private var header: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(model.assistantTitle)
+                Text(model.assistantChat ? model.agentTitle : model.assistantTitle)
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
                     .font(.system(size: 22, weight: .semibold, design: .rounded))
@@ -81,6 +81,13 @@ struct ContentView: View {
                     } else {
                         ServerOSIndicators(os: model.litServerOS)
                     }
+                    Button { model.setAssistantChat(!model.assistantChat) } label: {
+                        ServerPill(label: model.agentTitle, online: model.assistantInboxOnline, inUse: model.assistantChat)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(assistantPillLabel)
+                    .accessibilityAddTraits(.isButton)
                 }
             }
             Spacer()
@@ -114,7 +121,23 @@ struct ContentView: View {
             .padding(.bottom, 6)
     }
 
+    private var assistantPillLabel: String {
+        var parts = [model.agentTitle]
+        if model.assistantInboxOnline { parts.append("reachable") }
+        if model.assistantChat { parts.append("selected") }
+        return parts.joined(separator: ", ")
+    }
+
     private var statusText: String {
+        if model.assistantChat {
+            switch model.state {
+            case .listening: return "Listening…"
+            case .thinking: return "Thinking…"
+            case .speaking: return "Speaking"
+            case .idle, .offline:
+                return model.assistantInboxOnline ? "Connected to \(model.agentTitle)" : "\(model.agentTitle) inbox unreachable"
+            }
+        }
         switch model.state {
         case .idle: return model.demoMode ? "At your service (demo)" : "At your service"
         case .listening: return "Listening…"
@@ -128,10 +151,12 @@ struct ContentView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 10) {
-                    ForEach(model.messages) { m in
+                    ForEach(model.messages.filter { !hiddenWhileAssistant($0) }) { m in
                         MessageBubble(message: m,
+                                      assistantNote: model.assistantSendState[m.id] ?? "",
                                       onApprove: { a in Task { await model.approve(a) } },
-                                      onCancel: { a in Task { await model.cancel(a) } })
+                                      onCancel: { a in Task { await model.cancel(a) } },
+                                      onSendToAssistant: { message in Task { await model.sendToAssistant(message) } })
                             .id(m.id)
                     }
                 }
@@ -241,8 +266,14 @@ struct ContentView: View {
     }
 
     private func openSetupIfNeeded() {
+        if model.assistantChat { return }
         if model.needsOnboarding { showOnboarding = true }
         else if !model.isConfigured { showSettings = true }
+    }
+
+    /// API-key and server-offline notes stay out of the Assistant conversation.
+    private func hiddenWhileAssistant(_ message: ChatMessage) -> Bool {
+        model.assistantChat && message.role == .system && LumenModel.providerNag(message.text)
     }
 
     private func consumeListen() {
@@ -325,7 +356,7 @@ private struct HistoryView: View {
         NavigationStack {
             List(model.messages) { message in
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(message.role == .me ? "You" : (message.role == .lumen ? model.assistantTitle : "Note"))
+                    Text(historyName(message.role))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.accent)
                     Text(message.text).font(.body)
@@ -344,6 +375,15 @@ private struct HistoryView: View {
             }
         }
         .tint(Theme.accent)
+    }
+
+    private func historyName(_ role: ChatMessage.Role) -> String {
+        switch role {
+        case .me: return "You"
+        case .lumen: return model.assistantTitle
+        case .assistant: return "Assistant"
+        case .system: return "Note"
+        }
     }
 }
 
@@ -504,8 +544,10 @@ struct ServerPill: View {
 
 struct MessageBubble: View {
     let message: ChatMessage
+    var assistantNote: String = ""
     var onApprove: (PCAction) -> Void = { _ in }
     var onCancel: (PCAction) -> Void = { _ in }
+    var onSendToAssistant: (ChatMessage) -> Void = { _ in }
 
     var body: some View {
         switch message.role {
@@ -515,13 +557,30 @@ struct MessageBubble: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity).padding(.vertical, 4)
         case .me:
-            HStack {
-                Spacer(minLength: 50)
-                Text(message.text)
-                    .padding(.horizontal, 14).padding(.vertical, 10)
-                    .foregroundStyle(.black)
-                    .background(LinearGradient(colors: [Theme.accent, Theme.accent2], startPoint: .topLeading, endPoint: .bottomTrailing),
-                                in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack {
+                    Spacer(minLength: 50)
+                    Text(message.text)
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .foregroundStyle(.black)
+                        .background(LinearGradient(colors: [Theme.accent, Theme.accent2], startPoint: .topLeading, endPoint: .bottomTrailing),
+                                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                }
+                if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    HStack(spacing: 8) {
+                        Button("Send to Assistant") { onSendToAssistant(message) }
+                            .font(.caption2.weight(.semibold))
+                            .buttonStyle(.borderless)
+                            .tint(Theme.accent)
+                            .disabled(assistantNote == "Sending…")
+                        if !assistantNote.isEmpty {
+                            Text(assistantNote)
+                                .font(.caption2)
+                                .foregroundStyle(assistantNote == "Sent" || assistantNote == "Sending…" ? Color.secondary : Color.red)
+                                .multilineTextAlignment(.trailing)
+                        }
+                    }
+                }
             }
         case .lumen:
             HStack(alignment: .bottom) {
@@ -536,6 +595,19 @@ struct MessageBubble: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 11)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Theme.stroke))
+                Spacer(minLength: 40)
+            }
+        case .assistant:
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Assistant")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.accent)
+                    Text(message.text).foregroundStyle(.white)
                 }
                 .padding(.horizontal, 14).padding(.vertical, 11)
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))

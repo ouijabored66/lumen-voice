@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: revoke, status, wait-build, withdraw-and-attach, update-notes, list-certs, fix-age-rating, attach, export-notes, or resubmit-162
+        description: revoke, status, wait-build, withdraw-and-attach, update-notes, list-certs, fix-age-rating, attach, export-notes, resubmit-162, bootstrap-dist-cert, dev-profile, or dev-profiles-reuse
         required: true
         type: string
       cert_id:
@@ -21,6 +21,35 @@ on:
         required: false
         default: "6"
         type: string
+      udid:
+        description: Device UDID for dev-profile (comma-separated)
+        required: false
+        type: string
+      bundle_id:
+        description: Bundle id for dev-profile (comma-separated)
+        required: false
+        type: string
+      csr_b64:
+        description: Unused (kept for compatibility). dev-profile now generates the key on the runner and stores DEV_CERT_P12_*.
+        required: false
+        type: string
+      ipa_repo:
+        description: Repo of an unsigned IPA artifact to sign (dev-profile)
+        required: false
+        type: string
+      ipa_run_id:
+        description: Workflow run id of the unsigned IPA artifact (dev-profile)
+        required: false
+        type: string
+      ipa_artifact:
+        description: Artifact name of the unsigned IPA
+        required: false
+        default: SoundCaptions-unsigned-ipa
+        type: string
+      ipa_url:
+        description: Direct URL of an unsigned IPA or zip (dev-profile fallback)
+        required: false
+        type: string
 jobs:
   ops:
     runs-on: ubuntu-latest
@@ -33,6 +62,18 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
           REVIEW_NOTES_BODY: ${{ secrets.REVIEW_NOTES_BODY }}
+          GH_SECRETS_TOKEN: ${{ (inputs.command == 'bootstrap-dist-cert' || inputs.command == 'dev-profile') && secrets.GH_SECRETS_TOKEN || '' }}
+          DIST_CERT_P12_BASE64: ${{ inputs.command == 'bootstrap-dist-cert' && secrets.DIST_CERT_P12_BASE64 || '' }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DEV_UDID: ${{ inputs.udid }}
+          DEV_BUNDLE_ID: ${{ inputs.bundle_id }}
+          DEV_CSR_B64: ${{ inputs.csr_b64 }}
+          DEV_CERT_P12_BASE64: ${{ (inputs.command == 'dev-profile' || inputs.command == 'dev-profiles-reuse') && secrets.DEV_CERT_P12_BASE64 || '' }}
+          DEV_CERT_P12_PASSWORD: ${{ (inputs.command == 'dev-profile' || inputs.command == 'dev-profiles-reuse') && secrets.DEV_CERT_P12_PASSWORD || '' }}
+          DEV_IPA_REPO: ${{ inputs.ipa_repo }}
+          DEV_IPA_RUN_ID: ${{ inputs.ipa_run_id }}
+          DEV_IPA_ARTIFACT: ${{ inputs.ipa_artifact }}
+          DEV_IPA_URL: ${{ inputs.ipa_url }}
         run: |
           set -euo pipefail
           cmd="${{ inputs.command }}"
@@ -61,6 +102,18 @@ jobs:
             attach)
               ruby .github/scripts/asc_ops.rb attach "${{ inputs.version }}" "${{ inputs.build }}"
               ;;
+            bootstrap-dist-cert)
+              umask 077
+              ruby .github/scripts/app_store_signing.rb bootstrap "$RUNNER_TEMP/bootstrap"
+              ;;
+            dev-profile)
+              umask 077
+              ruby .github/scripts/dev_profile.rb "$RUNNER_TEMP/dev-profile"
+              ;;
+            dev-profiles-reuse)
+              umask 077
+              ruby .github/scripts/dev_profiles_reuse.rb "$RUNNER_TEMP/dev-profile"
+              ;;
             export-notes)
               mkdir -p "$RUNNER_TEMP/asc-report"
               ASC_REPORT_DIR="$RUNNER_TEMP/asc-report" ruby .github/scripts/asc_resubmit.rb export
@@ -74,6 +127,14 @@ jobs:
               exit 1
               ;;
           esac
+      - name: Upload dev profile (public cert + profile only)
+        if: ${{ inputs.command == 'dev-profile' || inputs.command == 'dev-profiles-reuse' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-profile
+          path: ${{ runner.temp }}/dev-profile
+          if-no-files-found: error
+          retention-days: 1
       - name: Upload redacted report
         if: ${{ always() && (inputs.command == 'export-notes' || inputs.command == 'resubmit-162') }}
         uses: actions/upload-artifact@v4

@@ -29,12 +29,14 @@ final class WatchSync: NSObject, WCSessionDelegate {
     @MainActor
     private func context(from model: LumenModel) -> [String: String] {
         let cloudURL = model.activeCustom?.cloudURL.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cloudModel = model.activeCustom?.model.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return ["speakReplies": model.speakReplies ? "1" : "0",
                 "demoMode": model.demoMode ? "1" : "0",
                 "title": model.assistantTitle,
                 "speechVoice": model.speechVoiceID,
                 "speechRate": String(model.speechRate),
                 "cloudURL": cloudURL,
+                "cloudModel": cloudModel,
                 "cloudKey": cloudURL.isEmpty ? "" : model.sharedProviderKey(),
                 "actions": model.pendingWatchActions()]
     }
