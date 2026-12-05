@@ -237,15 +237,25 @@ private extension AIProvider {
 enum AssistantWebhook {
     static let defaultURL = "https://api2.cursor.sh/automations/webhook/747cd26b-7135-506a-b220-df3ea754f4a9"
     static let keyAccount = "assistant.senderKey"
+    static let replyAccount = "assistant.replyId"
     static let talkSource = "lumen-voice"
     static let probeSource = "probe"
+
+    /// UUID v4, created the first time and kept in the Keychain.
+    static func loadReplyId() -> String {
+        let found = Keychain.get(replyAccount).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !found.isEmpty { return found }
+        let made = UUID().uuidString
+        Keychain.set(made, for: replyAccount)
+        return made
+    }
 
     enum Outcome: Equatable {
         case sent
         case failed(String)
     }
 
-    static func deliver(url rawURL: String, key rawKey: String, message: String, source: String, stamped: Bool) async -> Outcome {
+    static func deliver(url rawURL: String, key rawKey: String, message: String, source: String, stamped: Bool, replyId: String?) async -> Outcome {
         let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return .failed("Enter a sender key in Settings.") }
         let trimmedURL = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -255,7 +265,11 @@ enum AssistantWebhook {
             return .failed(trimmedURL.isEmpty ? "Enter a webhook URL in Settings." : "The webhook address needs to start with https.")
         }
         var body: [String: String] = ["message": message, "source": source]
-        if stamped { body["sent_at"] = stamp.string(from: Date()) }
+        if stamped {
+            body["sent_at"] = stamp.string(from: Date())
+            let id = replyId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !id.isEmpty { body["reply_id"] = id }
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: body) else {
             return .failed("Couldn't send that message.")
         }
@@ -273,6 +287,37 @@ enum AssistantWebhook {
             return .failed("The webhook returned \(code).")
         } catch {
             return .failed("Couldn't reach the webhook.")
+        }
+    }
+
+    /// `{inbox}/replies/{replyId}?after={lastSeen}`. No key is attached; the id is the secret.
+    static func repliesURL(inbox raw: String, replyId: String, after: Int) -> URL? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        guard !trimmed.isEmpty,
+              var parts = URLComponents(string: trimmed),
+              let scheme = parts.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              parts.host != nil else { return nil }
+        let id = replyId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? replyId
+        if parts.path.isEmpty || parts.path == "/" { parts.path = "/replies/\(id)" }
+        else { parts.path += "/replies/\(id)" }
+        var items = parts.queryItems ?? []
+        items.append(URLQueryItem(name: "after", value: String(max(0, after))))
+        parts.queryItems = items
+        return parts.url
+    }
+
+    static func replies(from data: Data) -> [(id: Int, text: String)] {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = obj["replies"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { row in
+            let id: Int
+            if let number = row["id"] as? Int { id = number }
+            else if let number = row["id"] as? NSNumber { id = number.intValue }
+            else { return nil }
+            guard id > 0 else { return nil }
+            return (id, (row["text"] as? String) ?? "")
         }
     }
 

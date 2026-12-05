@@ -685,7 +685,7 @@ extension LumenModel {
             switch message.role {
             case .me: return .init(fromMe: true, text: message.text)
             case .lumen: return .init(fromMe: false, text: message.text)
-            case .system: return nil
+            case .system, .assistant: return nil
             }
         }
         switch await CustomClient().reply(provider: provider, turns: turns, apiKey: sharedProviderKey()) {

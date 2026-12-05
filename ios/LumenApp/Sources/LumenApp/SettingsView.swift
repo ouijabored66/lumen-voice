@@ -180,10 +180,29 @@ struct SettingsView: View {
                             .font(.footnote)
                             .foregroundStyle(model.assistantWebhookNote == "Connection works." || model.assistantWebhookNote == "Sender key saved." || model.assistantWebhookNote == "Checking…" ? Theme.accent : Color.red)
                     }
+                    TextField("Reply inbox URL", text: $model.assistantInboxURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .onChange(of: model.assistantInboxURL) { _, _ in model.refreshInboxPolling() }
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Reply id")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text(model.assistantReplyId)
+                                .font(.caption.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
+                        Spacer()
+                        Button("Copy") { model.copyAssistantReplyId() }
+                    }
                 } header: {
                     Text("Send to Assistant")
                 } footer: {
-                    Text("Posts what you said to your Grok Bot. The reply shows up there, not in Lumen. The sender key stays in the Keychain on this iPhone.")
+                    Text("Posts what you said to your Grok Bot. Leave the reply inbox empty to skip answers. When it is set, new replies show up here as Assistant and are spoken with the iPhone voice. The sender key and reply id stay in the Keychain on this iPhone.")
                 }
 
                 Section {

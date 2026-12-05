@@ -64,7 +64,7 @@ struct ContentView: View {
     private var header: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(model.assistantTitle)
+                Text(model.assistantChat ? "Assistant" : model.assistantTitle)
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
                     .font(.system(size: 22, weight: .semibold, design: .rounded))
@@ -81,6 +81,13 @@ struct ContentView: View {
                     } else {
                         ServerOSIndicators(os: model.litServerOS)
                     }
+                    Button { model.setAssistantChat(!model.assistantChat) } label: {
+                        ServerPill(label: "Assistant", online: model.assistantChat, inUse: model.assistantChat)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(model.assistantChat ? "Assistant, selected" : "Assistant")
+                    .accessibilityAddTraits(.isButton)
                 }
             }
             Spacer()
@@ -116,7 +123,9 @@ struct ContentView: View {
 
     private var statusText: String {
         switch model.state {
-        case .idle: return model.demoMode ? "At your service (demo)" : "At your service"
+        case .idle:
+            if model.assistantChat { return "Talking with Assistant" }
+            return model.demoMode ? "At your service (demo)" : "At your service"
         case .listening: return "Listening…"
         case .thinking: return "Thinking…"
         case .speaking: return "Speaking"
@@ -327,7 +336,7 @@ private struct HistoryView: View {
         NavigationStack {
             List(model.messages) { message in
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(message.role == .me ? "You" : (message.role == .lumen ? model.assistantTitle : "Note"))
+                    Text(historyName(message.role))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.accent)
                     Text(message.text).font(.body)
@@ -346,6 +355,15 @@ private struct HistoryView: View {
             }
         }
         .tint(Theme.accent)
+    }
+
+    private func historyName(_ role: ChatMessage.Role) -> String {
+        switch role {
+        case .me: return "You"
+        case .lumen: return model.assistantTitle
+        case .assistant: return "Assistant"
+        case .system: return "Note"
+        }
     }
 }
 
@@ -557,6 +575,19 @@ struct MessageBubble: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 11)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Theme.stroke))
+                Spacer(minLength: 40)
+            }
+        case .assistant:
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Assistant")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.accent)
+                    Text(message.text).foregroundStyle(.white)
                 }
                 .padding(.horizontal, 14).padding(.vertical, 11)
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))

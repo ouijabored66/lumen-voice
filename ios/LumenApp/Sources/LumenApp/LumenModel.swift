@@ -12,7 +12,7 @@ struct PCAction: Equatable {
 }
 
 struct ChatMessage: Identifiable, Equatable {
-    enum Role { case me, lumen, system }
+    enum Role { case me, lumen, system, assistant }
     let id: UUID
     let role: Role
     var text: String
@@ -72,6 +72,14 @@ final class LumenModel: ObservableObject {
     @AppStorage("provider.grokModel") var grokModel = AIProvider.defaultGrokModel
     /// Where "Send to Assistant" posts. Not a secret.
     @AppStorage("assistant.webhookURL") var assistantWebhookURL = AssistantWebhook.defaultURL
+    /// Empty turns reply polling off.
+    @AppStorage("assistant.inboxURL") var assistantInboxURL = ""
+    /// Highest reply id already shown. The inbox is asked for anything newer.
+    @AppStorage("assistant.lastSeenId") private var assistantLastSeen = 0
+    /// Main-screen Assistant pill. Speech and typing go to the webhook instead of the model.
+    @Published var assistantChat: Bool = UserDefaults.standard.bool(forKey: "assistant.chat") {
+        didSet { UserDefaults.standard.set(assistantChat, forKey: "assistant.chat") }
+    }
     @Published private(set) var assistantKeySaved = false
     @Published private(set) var assistantKeySuffix = ""
     @Published var assistantWebhookNote = ""
@@ -112,6 +120,11 @@ final class LumenModel: ObservableObject {
     private var assistantKey: String = Keychain.get(AssistantWebhook.keyAccount) {
         didSet { Keychain.set(assistantKey, for: AssistantWebhook.keyAccount); publishSecrets() }
     }
+    /// Stable inbox secret. Generated once.
+    private let replyId: String = AssistantWebhook.loadReplyId()
+    var assistantReplyId: String { replyId }
+    private var inboxTask: Task<Void, Never>?
+    private var inboxFastUntil = Date.distantPast
 
     var connectionMode: String {
         if linkChoice == "provider" || linkChoice == "server" || linkChoice == "custom" { return linkChoice }
@@ -189,7 +202,8 @@ final class LumenModel: ObservableObject {
         if !serverToken.isEmpty { Keychain.set(serverToken, for: "server.token") }
         if !providerKey.isEmpty { Keychain.set(providerKey, for: "provider.apiKey") }
         if !assistantKey.isEmpty { Keychain.set(assistantKey, for: AssistantWebhook.keyAccount) }
-        Keychain.keepOnly(["provider.apiKey", "server.token", AssistantWebhook.keyAccount])
+        Keychain.set(replyId, for: AssistantWebhook.replyAccount)
+        Keychain.keepOnly(["provider.apiKey", "server.token", AssistantWebhook.keyAccount, AssistantWebhook.replyAccount])
         if let saved = Self.loadTranscript(), !saved.isEmpty {
             messages = saved
         } else if demoMode {
@@ -347,22 +361,32 @@ final class LumenModel: ObservableObject {
         assistantWebhookNote = ""
     }
 
+    func copyAssistantReplyId() {
+        UIPasteboard.general.string = replyId
+    }
+
+    func setAssistantChat(_ on: Bool) {
+        assistantChat = on
+        refreshInboxPolling()
+    }
+
     func testAssistantWebhook(draft: String) async {
         let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !typed.isEmpty { assistantKey = typed }
         assistantWebhookNote = "Checking…"
-        switch await AssistantWebhook.deliver(url: assistantWebhookURL, key: assistantKey, message: "ping", source: AssistantWebhook.probeSource, stamped: false) {
+        switch await AssistantWebhook.deliver(url: assistantWebhookURL, key: assistantKey, message: "ping", source: AssistantWebhook.probeSource, stamped: false, replyId: nil) {
         case .sent: assistantWebhookNote = "Connection works."
         case .failed(let reason): assistantWebhookNote = reason
         }
     }
 
-    /// Fire-and-forget. The answer arrives in Grok Bot, not in this transcript.
+    /// Posts one line. A reply, if the inbox is set, is added to the conversation by the poller.
     func sendToAssistant(_ message: ChatMessage) async {
         let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard message.role == .me, !text.isEmpty else { return }
         noteAssistant(message.id, "Sending…")
-        let outcome = await AssistantWebhook.deliver(url: assistantWebhookURL, key: assistantKey, message: text, source: AssistantWebhook.talkSource, stamped: true)
+        armReplyWatch()
+        let outcome = await AssistantWebhook.deliver(url: assistantWebhookURL, key: assistantKey, message: text, source: AssistantWebhook.talkSource, stamped: true, replyId: replyId)
         switch outcome {
         case .sent: noteAssistant(message.id, "Sent")
         case .failed(let reason): noteAssistant(message.id, reason)
@@ -373,6 +397,54 @@ final class LumenModel: ObservableObject {
         var next = assistantSendState
         next[id] = text
         assistantSendState = next
+    }
+
+    /// After a send, check often for two minutes. Otherwise the foreground loop is slower.
+    private func armReplyWatch() {
+        inboxFastUntil = Date().addingTimeInterval(120)
+        if appActive { startInboxLoop() }
+    }
+
+    private func startInboxLoop() {
+        inboxTask?.cancel()
+        let base = assistantInboxURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard appActive, !base.isEmpty else { inboxTask = nil; return }
+        inboxTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.pollInbox()
+                if Task.isCancelled { return }
+                let fast = (self?.inboxFastUntil ?? .distantPast) > Date()
+                let seconds: UInt64 = fast ? 3 : 30
+                try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            }
+        }
+    }
+
+    private func pollInbox() async {
+        guard let url = AssistantWebhook.repliesURL(inbox: assistantInboxURL, replyId: replyId, after: assistantLastSeen) else { return }
+        var request = URLRequest(url: url, timeoutInterval: 10)
+        request.httpMethod = "GET"
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(code) else { return }
+            showReplies(AssistantWebhook.replies(from: data))
+        } catch {
+            return
+        }
+    }
+
+    private func showReplies(_ rows: [(id: Int, text: String)]) {
+        let fresh = rows.filter { $0.id > assistantLastSeen }.sorted { $0.id < $1.id }
+        guard !fresh.isEmpty else { return }
+        for row in fresh {
+            assistantLastSeen = max(assistantLastSeen, row.id)
+            let text = row.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            messages.append(ChatMessage(role: .assistant, text: text))
+            if speakReplies { demoVoice.speak(text) }
+        }
+        saveTranscript()
     }
 
     /// The one saved key. Cloud addresses use it. It is not copied into another Keychain item.
@@ -583,12 +655,19 @@ final class LumenModel: ObservableObject {
                 try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
             }
         }
+        startInboxLoop()
     }
 
     func stopMonitoring() {
         probeTask?.cancel(); probeTask = nil
+        inboxTask?.cancel(); inboxTask = nil
         appActive = false
         updateWake()
+    }
+
+    func refreshInboxPolling() {
+        guard appActive else { return }
+        startInboxLoop()
     }
 
     /// Run a request on the active connection; if that machine is unreachable, re-check and try the other once.
@@ -634,6 +713,9 @@ final class LumenModel: ObservableObject {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return (nil, nil, assistantTitle) }
         guard !replying else { return (nil, "Lumen is still answering.", assistantTitle) }
+        if assistantChat && blockAISend() {
+            return (nil, "Nothing was sent.", "Assistant")
+        }
         if !demoMode && blockAISend() {
             return (nil, "Nothing was sent.", assistantTitle)
         }
@@ -644,6 +726,21 @@ final class LumenModel: ObservableObject {
         }
         stopSpeaking()
         messages.append(ChatMessage(role: .me, text: t))
+        if assistantChat {
+            state = .thinking
+            armReplyWatch()
+            let outcome = await AssistantWebhook.deliver(url: assistantWebhookURL, key: assistantKey, message: t, source: AssistantWebhook.talkSource, stamped: true, replyId: replyId)
+            switch outcome {
+            case .sent:
+                if let id = messages.last?.id { noteAssistant(id, "Sent") }
+                state = .idle
+                let waiting: String? = speak ? nil : "Waiting for the Assistant on iPhone."
+                return (nil, waiting, "Assistant")
+            case .failed(let reason):
+                fail(reason)
+                return (nil, reason, "Assistant")
+            }
+        }
         if demoMode {
             try? await Task.sleep(nanoseconds: 700_000_000)
             let reply = DemoBrain.reply(to: t)
@@ -683,6 +780,7 @@ final class LumenModel: ObservableObject {
             case .me: role = "me"
             case .lumen: role = "lumen"
             case .system: role = "system"
+            case .assistant: role = "assistant"
             }
             return StoredLine(role: role, text: message.text, date: message.date)
         }
@@ -694,7 +792,13 @@ final class LumenModel: ObservableObject {
         guard let data = try? Data(contentsOf: transcriptURL()),
               let lines = try? JSONDecoder().decode([StoredLine].self, from: data) else { return nil }
         return lines.map { line in
-            let role: ChatMessage.Role = line.role == "me" ? .me : (line.role == "lumen" ? .lumen : .system)
+            let role: ChatMessage.Role
+            switch line.role {
+            case "me": role = .me
+            case "lumen": role = .lumen
+            case "assistant": role = .assistant
+            default: role = .system
+            }
             return ChatMessage(role: role, text: line.text, date: line.date)
         }
     }
@@ -709,7 +813,7 @@ final class LumenModel: ObservableObject {
             switch m.role {
             case .me: return .init(fromMe: true, text: m.text)
             case .lumen: return .init(fromMe: false, text: m.text)
-            case .system: return nil
+            case .system, .assistant: return nil
             }
         }
         let model = provider == .grok ? grokModel : nil
