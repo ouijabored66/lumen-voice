@@ -468,9 +468,9 @@ final class LumenModel: ObservableObject {
         assistantSendState = next
     }
 
-    /// After a send, check often for two minutes. Otherwise the foreground loop is slower.
+    /// After a send, a server that ignores wait is polled every second for a minute.
     private func armReplyWatch() {
-        inboxFastUntil = Date().addingTimeInterval(120)
+        inboxFastUntil = Date().addingTimeInterval(60)
         if appActive { startInboxLoop() }
     }
 
@@ -482,11 +482,11 @@ final class LumenModel: ObservableObject {
         guard appActive, !base.isEmpty else { inboxTask = nil; return }
         inboxTask = Task { [weak self] in
             while !Task.isCancelled {
-                let held = await self?.pollInbox() ?? false
+                await self?.pollInbox()
                 if Task.isCancelled { return }
                 let eager = (self?.eagerWindow ?? .distantPast) > Date()
                 let ignores = self?.inboxIgnoresWait ?? true
-                let seconds: UInt64 = eager && ignores ? 1 : (eager && held ? 0 : 30)
+                let seconds: UInt64 = ignores ? (eager ? 1 : 30) : 0
                 if seconds > 0 {
                     try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
                 }
@@ -496,9 +496,8 @@ final class LumenModel: ObservableObject {
 
     private var eagerWindow: Date { inboxFastUntil }
 
-    private func pollInbox() async -> Bool {
-        let eager = inboxFastUntil > Date()
-        let wait = (eager && !inboxIgnoresWait) ? 25 : 0
+    private func pollInbox() async {
+        let wait = inboxIgnoresWait ? 0 : 25
         let started = Date()
         let outcome = await AssistantWebhook.fetchReplies(inbox: activeInbox, replyId: replyId, after: assistantLastSeen, wait: wait)
         let elapsed = Date().timeIntervalSince(started)
@@ -507,11 +506,9 @@ final class LumenModel: ObservableObject {
             setInboxOnline(true)
             if wait > 0 && rows.isEmpty && elapsed < 8 { inboxIgnoresWait = true }
             showReplies(rows)
-            return !rows.isEmpty || elapsed >= 8
         case .offline:
             setInboxOnline(false)
             if wait > 0 && elapsed < 8 { inboxIgnoresWait = true }
-            return false
         }
     }
 
