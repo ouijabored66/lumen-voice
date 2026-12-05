@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: revoke, status, wait-build, withdraw-and-attach, update-notes, list-certs, fix-age-rating, attach, export-notes, resubmit-162, or bootstrap-dist-cert
+        description: revoke, status, wait-build, withdraw-and-attach, update-notes, list-certs, fix-age-rating, attach, export-notes, resubmit-162, bootstrap-dist-cert, or dev-profile
         required: true
         type: string
       cert_id:
@@ -21,6 +21,18 @@ on:
         required: false
         default: "6"
         type: string
+      udid:
+        description: Device UDID for dev-profile
+        required: false
+        type: string
+      bundle_id:
+        description: Bundle id for dev-profile
+        required: false
+        type: string
+      csr_b64:
+        description: Base64 PEM CSR for dev-profile (public; key stays off the runner)
+        required: false
+        type: string
 jobs:
   ops:
     runs-on: ubuntu-latest
@@ -36,6 +48,9 @@ jobs:
           GH_SECRETS_TOKEN: ${{ inputs.command == 'bootstrap-dist-cert' && secrets.GH_SECRETS_TOKEN || '' }}
           DIST_CERT_P12_BASE64: ${{ inputs.command == 'bootstrap-dist-cert' && secrets.DIST_CERT_P12_BASE64 || '' }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          DEV_UDID: ${{ inputs.udid }}
+          DEV_BUNDLE_ID: ${{ inputs.bundle_id }}
+          DEV_CSR_B64: ${{ inputs.csr_b64 }}
         run: |
           set -euo pipefail
           cmd="${{ inputs.command }}"
@@ -68,6 +83,9 @@ jobs:
               umask 077
               ruby .github/scripts/app_store_signing.rb bootstrap "$RUNNER_TEMP/bootstrap"
               ;;
+            dev-profile)
+              ruby .github/scripts/dev_profile.rb "$RUNNER_TEMP/dev-profile"
+              ;;
             export-notes)
               mkdir -p "$RUNNER_TEMP/asc-report"
               ASC_REPORT_DIR="$RUNNER_TEMP/asc-report" ruby .github/scripts/asc_resubmit.rb export
@@ -81,6 +99,14 @@ jobs:
               exit 1
               ;;
           esac
+      - name: Upload dev profile (public cert + profile only)
+        if: ${{ inputs.command == 'dev-profile' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-profile
+          path: ${{ runner.temp }}/dev-profile
+          if-no-files-found: error
+          retention-days: 1
       - name: Upload redacted report
         if: ${{ always() && (inputs.command == 'export-notes' || inputs.command == 'resubmit-162') }}
         uses: actions/upload-artifact@v4
