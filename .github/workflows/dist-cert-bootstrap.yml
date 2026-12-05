@@ -1,0 +1,50 @@
+# Dist cert bootstrap: creates ONE Apple Distribution certificate and stores its identity
+# as the repo secrets DIST_CERT_P12_BASE64 and DIST_CERT_P12_PASSWORD, which the
+# App Store workflow reuses on every run.
+#
+# Prerequisites:
+#   1. A fine-grained personal access token limited to this repo with
+#      Repository permission "Secrets: Read and write", saved as the repo secret
+#      GH_SECRETS_TOKEN. The built-in GITHUB_TOKEN cannot write Actions secrets.
+#   2. A free distribution slot. Apple allows 2 distribution certificates. Run the
+#      ASC ops workflow with command list-certs first. If 2 exist, this workflow
+#      stops without creating anything and lists them; revoke one yourself.
+#
+# Run it once. It refuses to run if DIST_CERT_P12_BASE64 is already set (delete that
+# secret first if you really want a replacement). The private key is never printed.
+name: Dist cert bootstrap
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type create-one-dist-cert to confirm
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dist-cert-bootstrap
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    if: ${{ inputs.confirm == 'create-one-dist-cert' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the certificate and store the secrets
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          GH_SECRETS_TOKEN: ${{ secrets.GH_SECRETS_TOKEN }}
+          DIST_CERT_P12_BASE64: ${{ secrets.DIST_CERT_P12_BASE64 }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ruby .github/scripts/app_store_signing.rb bootstrap "$RUNNER_TEMP/bootstrap"
