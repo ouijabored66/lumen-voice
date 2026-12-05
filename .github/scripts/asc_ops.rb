@@ -93,10 +93,11 @@ def cmd_revoke(token, cert_id)
   name = attrs["name"].to_s
   serial = attrs["serialNumber"].to_s
   exp = attrs["expirationDate"].to_s
-  if kind.include?("DEVELOPMENT") || kind == "IOS_DEVELOPMENT" || kind == "MAC_DEVELOPMENT"
-    die("Refusing to revoke a development certificate (#{kind}).")
+  ci_dev = kind == "DEVELOPMENT" && name.include?("Created via API")
+  if kind.include?("DEVELOPMENT") && !ci_dev
+    die("Refusing to revoke a development certificate (#{kind}) not created by CI.")
   end
-  unless kind.include?("DISTRIBUTION")
+  unless kind.include?("DISTRIBUTION") || ci_dev
     die("Refusing to revoke certificate type #{kind}.")
   end
   if kind.include?("MANAGED")
@@ -106,7 +107,7 @@ def cmd_revoke(token, cert_id)
   unless [200, 204].include?(del)
     die("Could not revoke #{cert_id} (#{del}). #{error_detail(del_parsed)}")
   end
-  puts "Revoked Apple Distribution certificate #{cert_id} (#{name}, type #{kind}, serial #{serial}, expires #{exp})."
+  puts "Revoked certificate #{cert_id} (#{name}, type #{kind}, serial #{serial}, expires #{exp})."
 end
 
 def version_for(token, version_string)
