@@ -161,26 +161,30 @@ begin
     stage = File.join(work, "stage"); FileUtils.rm_rf(stage); FileUtils.mkdir_p(stage)
     die("Could not unzip the IPA.") unless system("unzip", "-qo", ipa, "-d", stage)
     app = Dir[File.join(stage, "Payload", "*.app")].first or die("No app in the IPA.")
-    args = []
-    bundle_dirs = [app] + Dir[File.join(app, "{Watch,PlugIns}", "*.{app,appex}")]
-    bundle_dirs.each do |dir|
-      bid = plist_value(File.join(dir, "Info.plist"), "CFBundleIdentifier")
-      prov = profiles[bid] or die("No profile requested for nested bundle #{bid}.")
-      FileUtils.cp(prov, File.join(dir, "embedded.mobileprovision"))
-      ent = File.join(work, "#{bid}.ent.plist")
-      profile_entitlements(prov, ent)
-      scope = dir == app ? "main" : dir.delete_prefix(app + "/")
-      args += ["-e", "#{scope}:#{ent}"]
-      puts "will sign #{scope} as #{bid}"
-    end
+    # Sign nested apps first, each as its own main bundle (scoped -e only reaches one slice
+    # of a fat binary), then the outer app without re-signing what is nested.
+    targets = Dir[File.join(app, "{Watch,PlugIns}", "*.{app,appex}")] + [app]
     key_pem = File.join(work, "k.pem"); cert_pem = File.join(work, "c.pem")
     old = File.umask(0o077)
     File.write(key_pem, p12.key.to_pem); File.write(cert_pem, x509.to_pem)
     File.umask(old)
     sensitive.push(key_pem, cert_pem)
-    ok = system(rcodesign_bin(work), "sign", "--timestamp-url", "none", "--pem-file", key_pem, "--pem-file", cert_pem, *args, app, out: File::NULL)
+    rc = rcodesign_bin(work)
+    targets.each do |dir|
+      bid = plist_value(File.join(dir, "Info.plist"), "CFBundleIdentifier")
+      prov = profiles[bid] or die("No profile requested for bundle #{bid}.")
+      FileUtils.cp(prov, File.join(dir, "embedded.mobileprovision"))
+      ent = File.join(work, "#{bid}.ent.plist")
+      profile_entitlements(prov, ent)
+      extra = dir == app ? ["--exclude", "**"] : []
+      puts "signing #{dir == app ? 'main app' : dir.delete_prefix(app + '/')} as #{bid}"
+      ok = system(rc, "sign", "--timestamp-url", "none", "--pem-file", key_pem, "--pem-file", cert_pem, "-e", ent, *extra, dir, out: File::NULL, err: File::NULL)
+      unless ok
+        shred(key_pem, cert_pem)
+        die("Could not sign #{bid}.")
+      end
+    end
     shred(key_pem, cert_pem)
-    die("Could not sign the app.") unless ok
     dest = File.join(out, "SoundCaptions-dev.ipa")
     die("Could not zip the signed IPA.") unless system("bash", "-c", "cd #{Shellwords.escape(stage)} && zip -qr #{Shellwords.escape(dest)} Payload")
     puts "signed IPA written (#{File.size(dest)} bytes), version #{plist_value(File.join(app, 'Info.plist'), 'CFBundleVersion')}"
