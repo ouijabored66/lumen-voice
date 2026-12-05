@@ -84,7 +84,7 @@ enum CustomPreset: String, CaseIterable, Identifiable {
     var provider: CustomProvider {
         switch self {
         case .grok:
-            return .make(name: "Grok", cloudURL: "https://api.x.ai/v1", route: .cloud, model: "grok-4")
+            return .make(name: "Grok", cloudURL: "https://api.x.ai/v1", route: .cloud, model: AIProvider.defaultGrokModel)
         case .openRouter:
             return .make(name: "OpenRouter", cloudURL: "https://openrouter.ai/api/v1", route: .cloud, model: "meta-llama/llama-3.3-70b-instruct")
         case .groq:
@@ -98,7 +98,7 @@ enum CustomPreset: String, CaseIterable, Identifiable {
 }
 
 enum CustomFailure: Error, Equatable {
-    case rejected, unreachable, empty, blocked, noURL, noModel
+    case rejected, unreachable, empty, blocked, noURL, noModel, unknownModel
 }
 
 enum CustomHTTP {
@@ -180,6 +180,7 @@ struct CustomClient {
                 let os = await resolveOS(base: base, apiKey: apiKey, primary: .ok(payload.reply))
                 return .success(CustomReach(name: provider.name, os: os))
             case .failure(.rejected): return .failure(.rejected)
+            case .failure(.unknownModel): return .failure(.unknownModel)
             case .failure(.blocked): sawBlocked = true
             case .failure: break
             }
@@ -289,7 +290,10 @@ struct CustomClient {
             let text = Self.replyText(reply.data).trimmingCharacters(in: .whitespacesAndNewlines)
             return text.isEmpty ? .failure(.empty) : .success(ChatPayload(text: text, reply: reply))
         case .rejected: return .failure(.rejected)
-        case .unreachable, .notFound: return .failure(.unreachable)
+        case .notFound:
+            if request.url?.host?.lowercased() == "api.x.ai" { return .failure(.unknownModel) }
+            return .failure(.unreachable)
+        case .unreachable: return .failure(.unreachable)
         case .blocked: return .failure(.blocked)
         }
     }
@@ -597,6 +601,11 @@ extension LumenModel {
 
     func testProviderRoute(_ route: CustomRoute) async {
         guard var provider = activeCustom else { customNote = "Add a provider first."; return }
+        if Self.needsXAIKey(provider) && CustomKey.trimmed(sharedProviderKey()).isEmpty {
+            customConnectedName = nil
+            customNote = "Enter an xAI API key in Settings."
+            return
+        }
         if blockAISend() {
             customNote = "Nothing was sent. Tap Agree first."
             return
@@ -623,6 +632,9 @@ extension LumenModel {
             if route == .local { customNote = "Add a local URL." }
             else if route == .cloud { customNote = "Add a cloud URL." }
             else { customNote = "Add a local or cloud URL." }
+        case .failure(.unknownModel):
+            customConnectedName = nil
+            customNote = "That model was not found. Check the model name."
         case .failure:
             customConnectedName = nil
             customNote = "Can't reach \(provider.name). Check the URL and try again."
@@ -664,6 +676,11 @@ extension LumenModel {
             fail(err)
             return (nil, err)
         }
+        if Self.needsXAIKey(provider) && CustomKey.trimmed(sharedProviderKey()).isEmpty {
+            let err = "Enter an xAI API key in Settings."
+            fail(err)
+            return (nil, err)
+        }
         let turns = messages.compactMap { message -> ProviderClient.Turn? in
             switch message.role {
             case .me: return .init(fromMe: true, text: message.text)
@@ -692,12 +709,17 @@ extension LumenModel {
             case .blocked: err = "Plain http is only allowed for a local address, 100.x, .local, or .ts.net."
             case .noURL: err = "Add a local or cloud URL in Settings."
             case .noModel: err = "Choose a model in Settings."
+            case .unknownModel: err = "That model was not found. Check the model name in Settings."
             case .empty: err = "The assistant sent an empty reply."
             case .unreachable: err = "Can't reach \(provider.name). Check the URL and try again."
             }
             fail(err)
             return (nil, err)
         }
+    }
+
+    private static func needsXAIKey(_ provider: CustomProvider) -> Bool {
+        provider.bases().contains { $0.host?.lowercased() == "api.x.ai" }
     }
 
     func persistCustom() {

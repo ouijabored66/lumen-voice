@@ -35,7 +35,7 @@ struct ChatMessage: Identifiable, Equatable {
 enum LumenState: Equatable { case idle, listening, thinking, speaking, offline }
 
 enum ProviderLinkStatus: Equatable {
-    case idle, checking, connected(String), rejected, unrecognized, unreachable
+    case idle, checking, connected(String), rejected, unrecognized, unreachable, missing, unknownModel
 }
 
 enum ServerLinkStatus: Equatable {
@@ -66,6 +66,17 @@ final class LumenModel: ObservableObject {
     }
     @Published private(set) var assistantTitle = "Lumen"
     @Published private(set) var providerStatus: ProviderLinkStatus = .idle
+    /// Raw provider id from the saved key (`grok`, `claude`, …). Empty when no key is saved.
+    @Published private(set) var providerKind = ""
+    /// Grok model id. Not a secret. Blank means grok-4.7.
+    @AppStorage("provider.grokModel") var grokModel = AIProvider.defaultGrokModel
+    /// Where "Send to Assistant" posts. Not a secret.
+    @AppStorage("assistant.webhookURL") var assistantWebhookURL = AssistantWebhook.defaultURL
+    @Published private(set) var assistantKeySaved = false
+    @Published private(set) var assistantKeySuffix = ""
+    @Published var assistantWebhookNote = ""
+    /// Short confirmation on a user line. Not saved with the transcript.
+    @Published var assistantSendState: [UUID: String] = [:]
     @Published private(set) var providerKeySaved = false
     @Published private(set) var providerKeySuffix = ""
     @Published private(set) var serverSaved: [String: Bool] = [:]
@@ -97,6 +108,9 @@ final class LumenModel: ObservableObject {
     }
     private var providerKey: String = Keychain.get("provider.apiKey") {
         didSet { Keychain.set(providerKey, for: "provider.apiKey"); publishSecrets() }
+    }
+    private var assistantKey: String = Keychain.get(AssistantWebhook.keyAccount) {
+        didSet { Keychain.set(assistantKey, for: AssistantWebhook.keyAccount); publishSecrets() }
     }
 
     var connectionMode: String {
@@ -174,7 +188,8 @@ final class LumenModel: ObservableObject {
         UserDefaults.standard.removeObject(forKey: "serverURL")
         if !serverToken.isEmpty { Keychain.set(serverToken, for: "server.token") }
         if !providerKey.isEmpty { Keychain.set(providerKey, for: "provider.apiKey") }
-        Keychain.keepOnly(["provider.apiKey", "server.token"])
+        if !assistantKey.isEmpty { Keychain.set(assistantKey, for: AssistantWebhook.keyAccount) }
+        Keychain.keepOnly(["provider.apiKey", "server.token", AssistantWebhook.keyAccount])
         if let saved = Self.loadTranscript(), !saved.isEmpty {
             messages = saved
         } else if demoMode {
@@ -248,7 +263,7 @@ final class LumenModel: ObservableObject {
         let typed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = typed.isEmpty ? providerKey : typed
         guard !key.isEmpty else {
-            providerStatus = .idle
+            providerStatus = .missing
             refreshTitle()
             return
         }
@@ -265,12 +280,14 @@ final class LumenModel: ObservableObject {
             return
         }
         providerStatus = .checking
-        switch await ProviderClient().verify(key: key) {
+        let model = provider == .grok ? grokModel : nil
+        switch await ProviderClient().verify(key: key, model: model) {
         case .success(let (found, os)):
             providerStatus = .connected(found.title)
             noteServerOS(os)
         case .failure(.rejected): providerStatus = .rejected
         case .failure(.unrecognized): providerStatus = .unrecognized
+        case .failure(.unknownModel): providerStatus = .unknownModel
         case .failure: providerStatus = .unreachable
         }
         refreshTitle()
@@ -313,6 +330,49 @@ final class LumenModel: ObservableObject {
         customConnectedName = nil
         customNote = ""
         refreshTitle()
+    }
+
+    func saveAssistantKey(_ raw: String) {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            if assistantKey.isEmpty { assistantWebhookNote = "Enter a sender key." }
+            return
+        }
+        assistantKey = key
+        assistantWebhookNote = "Sender key saved."
+    }
+
+    func clearAssistantKey() {
+        assistantKey = ""
+        assistantWebhookNote = ""
+    }
+
+    func testAssistantWebhook(draft: String) async {
+        let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !typed.isEmpty { assistantKey = typed }
+        assistantWebhookNote = "Checking…"
+        switch await AssistantWebhook.deliver(url: assistantWebhookURL, key: assistantKey, message: "ping", source: AssistantWebhook.probeSource, stamped: false) {
+        case .sent: assistantWebhookNote = "Connection works."
+        case .failed(let reason): assistantWebhookNote = reason
+        }
+    }
+
+    /// Fire-and-forget. The answer arrives in Grok Bot, not in this transcript.
+    func sendToAssistant(_ message: ChatMessage) async {
+        let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard message.role == .me, !text.isEmpty else { return }
+        noteAssistant(message.id, "Sending…")
+        let outcome = await AssistantWebhook.deliver(url: assistantWebhookURL, key: assistantKey, message: text, source: AssistantWebhook.talkSource, stamped: true)
+        switch outcome {
+        case .sent: noteAssistant(message.id, "Sent")
+        case .failed(let reason): noteAssistant(message.id, reason)
+        }
+    }
+
+    private func noteAssistant(_ id: UUID, _ text: String) {
+        var next = assistantSendState
+        next[id] = text
+        assistantSendState = next
     }
 
     /// The one saved key. Cloud addresses use it. It is not copied into another Keychain item.
@@ -376,6 +436,9 @@ final class LumenModel: ObservableObject {
     private func publishSecrets() {
         providerKeySaved = !providerKey.isEmpty
         providerKeySuffix = Self.publicSuffix(providerKey)
+        providerKind = AIProvider.detect(providerKey)?.rawValue ?? ""
+        assistantKeySaved = !assistantKey.isEmpty
+        assistantKeySuffix = Self.publicSuffix(assistantKey)
         var saved: [String: Bool] = [:]
         var suffix: [String: String] = [:]
         for s in ServerID.allCases {
@@ -637,8 +700,8 @@ final class LumenModel: ObservableObject {
     }
 
     private func providerReply(speak: Bool) async -> (say: String?, error: String?) {
-        guard AIProvider.detect(providerKey) != nil else {
-            let err = "Add an API key in Settings."
+        guard let provider = AIProvider.detect(providerKey) else {
+            let err = providerKey.isEmpty ? "Enter an API key in Settings." : "That API key isn't a recognized provider."
             fail(err)
             return (nil, err)
         }
@@ -649,7 +712,8 @@ final class LumenModel: ObservableObject {
             case .system: return nil
             }
         }
-        switch await ProviderClient().reply(key: providerKey, history: turns) {
+        let model = provider == .grok ? grokModel : nil
+        switch await ProviderClient().reply(key: providerKey, history: turns, model: model) {
         case .success(let say):
             let text = say.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else {
@@ -667,6 +731,7 @@ final class LumenModel: ObservableObject {
             case .rejected: err = "That API key was rejected. Check it in Settings."
             case .unreachable: err = "Can't reach the assistant. Check your connection and try again."
             case .unrecognized: err = "That API key isn't a recognized provider."
+            case .unknownModel: err = "That model was not found. Check the model name in Settings."
             case .empty: err = "The assistant sent an empty reply."
             }
             fail(err)

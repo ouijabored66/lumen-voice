@@ -14,6 +14,11 @@ enum AIProvider: String {
         }
     }
 
+    /// Current flagship on api.x.ai. A blank Settings field uses this.
+    static let defaultGrokModel = "grok-4.7"
+    /// Models a person can pick. Anything else can be typed.
+    static let grokModelChoices = ["grok-4.7", "grok-4.6", "grok-4.5"]
+
     /// `xai-` Grok, `sk-ant-` Claude, `AIza` Gemini, `gsk_` Groq, `sk-or-` OpenRouter.
     static func detect(_ key: String) -> AIProvider? {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -27,7 +32,7 @@ enum AIProvider: String {
 }
 
 enum ProviderFailure: Error {
-    case unrecognized, rejected, unreachable, empty
+    case unrecognized, rejected, unreachable, empty, unknownModel
 }
 
 /// Talks to a provider with URLSession only. The key is placed in a header for that call and nowhere else.
@@ -39,29 +44,43 @@ struct ProviderClient {
         let text: String
     }
 
-    func verify(key: String) async -> Result<(AIProvider, ServerOS?), ProviderFailure> {
+    func verify(key: String, model: String? = nil) async -> Result<(AIProvider, ServerOS?), ProviderFailure> {
         guard let provider = AIProvider.detect(key) else { return .failure(.unrecognized) }
+        var listed: ServerOS?
         switch await fetch(provider.modelsRequest(key: key)) {
         case .success(let data, let http):
-            return .success((provider, ServerOS.read(response: http, data: data)))
+            if provider != .grok {
+                return .success((provider, ServerOS.read(response: http, data: data)))
+            }
+            listed = ServerOS.read(response: http, data: data)
         case .failure(.rejected): return .failure(.rejected)
         case .failure: break
         }
-        let ping = provider.chatRequest(key: key, turns: [Turn(fromMe: true, text: "Hi")], maxTokens: 1)
-        switch await fetch(ping) {
-        case .failure(let error): return .failure(error)
+        let ping = provider.chatRequest(key: key, turns: [Turn(fromMe: true, text: "Hi")], model: model, maxTokens: 1)
+        switch await fetch(ping, notFound: provider == .grok ? .unknownModel : .unreachable) {
+        case .failure(.unknownModel): return .failure(.unknownModel)
+        case .failure(.rejected): return .failure(.rejected)
+        case .failure:
+            // The model list already accepted the key. A one-token chat can come back empty.
+            if listed != nil { return .success((provider, listed)) }
+            return .failure(.unreachable)
         case .success(let data, let http):
             let text = provider.parseReply(data).trimmingCharacters(in: .whitespacesAndNewlines)
-            if text.isEmpty { return .failure(.unreachable) }
-            return .success((provider, ServerOS.read(response: http, data: data)))
+            let os = ServerOS.read(response: http, data: data) ?? listed
+            if text.isEmpty {
+                if listed != nil { return .success((provider, os)) }
+                return .failure(.unreachable)
+            }
+            return .success((provider, os))
         }
     }
 
-    func reply(key: String, history: [Turn], maxTokens: Int = 400) async -> Result<String, ProviderFailure> {
+    func reply(key: String, history: [Turn], model: String? = nil, maxTokens: Int = 400) async -> Result<String, ProviderFailure> {
         guard let provider = AIProvider.detect(key) else { return .failure(.unrecognized) }
         let turns = Self.cleaned(history)
         guard !turns.isEmpty else { return .failure(.empty) }
-        switch await fetch(provider.chatRequest(key: key, turns: turns, maxTokens: maxTokens)) {
+        let request = provider.chatRequest(key: key, turns: turns, model: model, maxTokens: maxTokens)
+        switch await fetch(request, notFound: provider == .grok ? .unknownModel : .unreachable) {
         case .failure(let error): return .failure(error)
         case .success(let data, _):
             let text = provider.parseReply(data).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -86,12 +105,13 @@ struct ProviderClient {
 
     private enum HTTPResult { case success(Data, HTTPURLResponse?), failure(ProviderFailure) }
 
-    private func fetch(_ request: URLRequest) async -> HTTPResult {
+    private func fetch(_ request: URLRequest, notFound: ProviderFailure = .unreachable) async -> HTTPResult {
         do {
             let (data, resp) = try await URLSession.shared.data(for: request)
             let http = resp as? HTTPURLResponse
             let code = http?.statusCode ?? 0
             if code == 401 || code == 403 { return .failure(.rejected) }
+            if code == 404 { return .failure(notFound) }
             if (200...299).contains(code) { return .success(data, http) }
             return .failure(.unreachable)
         } catch {
@@ -108,13 +128,20 @@ private extension AIProvider {
         return request
     }
 
-    func chatRequest(key: String, turns: [ProviderClient.Turn], maxTokens: Int) -> URLRequest {
+    func chatRequest(key: String, turns: [ProviderClient.Turn], model: String? = nil, maxTokens: Int) -> URLRequest {
         var request = URLRequest(url: chatURL, timeoutInterval: 60)
         request.httpMethod = "POST"
         authorize(&request, key: key)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = chatBody(turns: turns, maxTokens: maxTokens)
+        request.httpBody = chatBody(turns: turns, model: resolvedModel(model), maxTokens: maxTokens)
         return request
+    }
+
+    /// Grok uses the typed model, or grok-4.7 when the field is blank. Other providers keep their fixed model.
+    func resolvedModel(_ typed: String?) -> String {
+        guard self == .grok else { return modelName }
+        let name = typed?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? Self.defaultGrokModel : name
     }
 
     /// Header only. The key is never written into the URL.
@@ -153,7 +180,7 @@ private extension AIProvider {
 
     private var modelName: String {
         switch self {
-        case .grok: return "grok-4"
+        case .grok: return Self.defaultGrokModel
         case .claude: return "claude-sonnet-4-5"
         case .gemini: return "gemini-2.5-flash"
         case .groq: return "llama-3.3-70b-versatile"
@@ -161,11 +188,11 @@ private extension AIProvider {
         }
     }
 
-    private func chatBody(turns: [ProviderClient.Turn], maxTokens: Int) -> Data? {
+    private func chatBody(turns: [ProviderClient.Turn], model: String, maxTokens: Int) -> Data? {
         switch self {
         case .claude:
             let messages = turns.map { ["role": $0.fromMe ? "user" : "assistant", "content": $0.text] }
-            return json(["model": modelName, "max_tokens": maxTokens, "system": ProviderClient.systemPrompt, "messages": messages])
+            return json(["model": model, "max_tokens": maxTokens, "system": ProviderClient.systemPrompt, "messages": messages])
         case .gemini:
             let contents = turns.map { turn -> [String: Any] in
                 ["role": turn.fromMe ? "user" : "model", "parts": [["text": turn.text]]]
@@ -178,7 +205,7 @@ private extension AIProvider {
         default:
             var messages: [[String: String]] = [["role": "system", "content": ProviderClient.systemPrompt]]
             messages += turns.map { ["role": $0.fromMe ? "user" : "assistant", "content": $0.text] }
-            return json(["model": modelName, "messages": messages, "max_tokens": maxTokens])
+            return json(["model": model, "messages": messages, "max_tokens": maxTokens])
         }
     }
 
@@ -204,4 +231,54 @@ private extension AIProvider {
     private func json(_ object: [String: Any]) -> Data? {
         try? JSONSerialization.data(withJSONObject: object)
     }
+}
+
+/// Posts one line to the owner's Grok Bot webhook. The sender key is a header only.
+enum AssistantWebhook {
+    static let defaultURL = "https://api2.cursor.sh/automations/webhook/747cd26b-7135-506a-b220-df3ea754f4a9"
+    static let keyAccount = "assistant.senderKey"
+    static let talkSource = "lumen-voice"
+    static let probeSource = "probe"
+
+    enum Outcome: Equatable {
+        case sent
+        case failed(String)
+    }
+
+    static func deliver(url rawURL: String, key rawKey: String, message: String, source: String, stamped: Bool) async -> Outcome {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return .failed("Enter a sender key in Settings.") }
+        let trimmedURL = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmedURL),
+              let scheme = url.scheme?.lowercased(), scheme == "https",
+              url.host != nil else {
+            return .failed(trimmedURL.isEmpty ? "Enter a webhook URL in Settings." : "The webhook address needs to start with https.")
+        }
+        var body: [String: String] = ["message": message, "source": source]
+        if stamped { body["sent_at"] = stamp.string(from: Date()) }
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else {
+            return .failed("Couldn't send that message.")
+        }
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.httpMethod = "POST"
+        request.httpBody = data
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue(key, forHTTPHeaderField: "X-Automation-Key")
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if (200...299).contains(code) { return .sent }
+            if code == 401 || code == 403 { return .failed("That sender key was rejected.") }
+            return .failed("The webhook returned \(code).")
+        } catch {
+            return .failed("Couldn't reach the webhook.")
+        }
+    }
+
+    private static let stamp: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
 }

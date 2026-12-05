@@ -55,7 +55,9 @@ final class WatchModel: ObservableObject {
     private static let historyLimit = 40
     private static let cloudAccount = "cloud.key"
     private static let cloudURLKey = "cloud.url"
+    private static let cloudModelKey = "cloud.model"
     private var cloudURL = ""
+    private var cloudModel = ""
     private var keepAlive: WatchKeepAlive?
     private var forceDirect = false
     private var inbox = WatchInbox()
@@ -71,6 +73,7 @@ final class WatchModel: ObservableObject {
     init() {
         WatchHub.model = self
         cloudURL = UserDefaults.standard.string(forKey: Self.cloudURLKey) ?? ""
+        cloudModel = UserDefaults.standard.string(forKey: Self.cloudModelKey) ?? ""
         discardSecrets()
         refreshDirect()
         if let data = UserDefaults.standard.data(forKey: Self.historyKey),
@@ -112,6 +115,10 @@ final class WatchModel: ObservableObject {
         if let url = ctx["cloudURL"] {
             cloudURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
             UserDefaults.standard.set(cloudURL, forKey: Self.cloudURLKey)
+        }
+        if let model = ctx["cloudModel"] {
+            cloudModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            UserDefaults.standard.set(cloudModel, forKey: Self.cloudModelKey)
         }
         if let key = ctx["cloudKey"] {
             Keychain.set(key, for: Self.cloudAccount)
@@ -272,7 +279,7 @@ final class WatchModel: ObservableObject {
             alive.end()
             if keepAlive === alive { keepAlive = nil }
         }
-        let direct = await WatchDirect.send(url: cloudURL, key: Keychain.get(Self.cloudAccount), text: text)
+        let direct = await WatchDirect.send(url: cloudURL, key: Keychain.get(Self.cloudAccount), model: cloudModel, text: text)
         guard generation == gen else { return "" }
         if let say = direct.say {
             append(.lumen, say)
@@ -808,10 +815,13 @@ private enum WatchDirect {
         old.invalidateAndCancel()
     }
 
-    static func send(url: String, key: String, text: String) async -> (say: String?, error: String?) {
+    static func send(url: String, key: String, model: String = "", text: String) async -> (say: String?, error: String?) {
         guard baseURL(url) != nil else { return (nil, "Set up Cloud on iPhone") }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return (nil, "The assistant sent an empty reply.") }
+        if key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && baseURL(url)?.host?.lowercased() == "api.x.ai" {
+            return (nil, "Enter an xAI API key in Settings.")
+        }
         switch await postRetry(url: url, path: "api/text", key: key, body: ["text": trimmed]) {
         case .success(let say): return (say, nil)
         case .rejected: return (nil, "That key was rejected.")
@@ -819,7 +829,9 @@ private enum WatchDirect {
         case .cancelled: return (nil, nil)
         case .empty, .unreachable, .transport: break
         }
-        let chat: [String: Any] = ["messages": [["role": "user", "content": trimmed]]]
+        var chat: [String: Any] = ["messages": [["role": "user", "content": trimmed]]]
+        let modelName = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !modelName.isEmpty { chat["model"] = modelName }
         switch await postRetry(url: url, path: "chat/completions", key: key, body: chat) {
         case .success(let say): return (say, nil)
         case .rejected: return (nil, "That key was rejected.")

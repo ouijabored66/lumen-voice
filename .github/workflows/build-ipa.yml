@@ -9,7 +9,7 @@ on:
       - "ios/**"
       - ".github/workflows/build-ipa.yml"
   pull_request:
-    branches: [watch-companion]
+    branches: [main, watch-companion]
     paths:
       - "ios/**"
       - ".github/workflows/build-ipa.yml"

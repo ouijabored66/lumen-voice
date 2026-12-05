@@ -66,6 +66,18 @@ struct OnboardingView: View {
         VStack(alignment: .leading, spacing: 12) {
             SecretEntry(title: "API Key", saved: model.providerKeySaved, suffix: model.providerKeySuffix,
                         draft: $providerDraft) { model.clearProviderKey() }
+            if GrokModelUI.shown(kind: model.providerKind, draft: providerDraft) {
+                Picker("Model", selection: GrokModelUI.selection(model)) {
+                    ForEach(GrokModelUI.choices(model.grokModel), id: \.self) { name in
+                        Text(name).tag(name)
+                    }
+                }
+                TextField("Model id", text: $model.grokModel, prompt: Text(AIProvider.defaultGrokModel))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(10)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
             statusBlock
             Button {
                 let typed = providerDraft
@@ -151,6 +163,8 @@ struct OnboardingView: View {
                 choice = .custom
             }
         case .unreachable: Text("Can't reach the provider. Check your connection and try again.").font(.footnote).foregroundStyle(.red)
+        case .missing: Text("Enter an API key, then tap Save and connect.").font(.footnote).foregroundStyle(.red)
+        case .unknownModel: Text("That model was not found. Check the model name in Settings.").font(.footnote).foregroundStyle(.red)
         }
     }
 

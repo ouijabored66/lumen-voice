@@ -130,8 +130,10 @@ struct ContentView: View {
                 LazyVStack(spacing: 10) {
                     ForEach(model.messages) { m in
                         MessageBubble(message: m,
+                                      assistantNote: model.assistantSendState[m.id] ?? "",
                                       onApprove: { a in Task { await model.approve(a) } },
-                                      onCancel: { a in Task { await model.cancel(a) } })
+                                      onCancel: { a in Task { await model.cancel(a) } },
+                                      onSendToAssistant: { message in Task { await model.sendToAssistant(message) } })
                             .id(m.id)
                     }
                 }
@@ -504,8 +506,10 @@ struct ServerPill: View {
 
 struct MessageBubble: View {
     let message: ChatMessage
+    var assistantNote: String = ""
     var onApprove: (PCAction) -> Void = { _ in }
     var onCancel: (PCAction) -> Void = { _ in }
+    var onSendToAssistant: (ChatMessage) -> Void = { _ in }
 
     var body: some View {
         switch message.role {
@@ -515,13 +519,30 @@ struct MessageBubble: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity).padding(.vertical, 4)
         case .me:
-            HStack {
-                Spacer(minLength: 50)
-                Text(message.text)
-                    .padding(.horizontal, 14).padding(.vertical, 10)
-                    .foregroundStyle(.black)
-                    .background(LinearGradient(colors: [Theme.accent, Theme.accent2], startPoint: .topLeading, endPoint: .bottomTrailing),
-                                in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack {
+                    Spacer(minLength: 50)
+                    Text(message.text)
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .foregroundStyle(.black)
+                        .background(LinearGradient(colors: [Theme.accent, Theme.accent2], startPoint: .topLeading, endPoint: .bottomTrailing),
+                                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                }
+                if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    HStack(spacing: 8) {
+                        Button("Send to Assistant") { onSendToAssistant(message) }
+                            .font(.caption2.weight(.semibold))
+                            .buttonStyle(.borderless)
+                            .tint(Theme.accent)
+                            .disabled(assistantNote == "Sending…")
+                        if !assistantNote.isEmpty {
+                            Text(assistantNote)
+                                .font(.caption2)
+                                .foregroundStyle(assistantNote == "Sent" || assistantNote == "Sending…" ? Color.secondary : Color.red)
+                                .multilineTextAlignment(.trailing)
+                        }
+                    }
+                }
             }
         case .lumen:
             HStack(alignment: .bottom) {
