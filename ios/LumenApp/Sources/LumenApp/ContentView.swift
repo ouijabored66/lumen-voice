@@ -129,10 +129,17 @@ struct ContentView: View {
     }
 
     private var statusText: String {
+        if model.assistantChat {
+            switch model.state {
+            case .listening: return "Listening…"
+            case .thinking: return "Thinking…"
+            case .speaking: return "Speaking"
+            case .idle, .offline:
+                return model.assistantInboxOnline ? "Connected to Assistant" : "Assistant inbox unreachable"
+            }
+        }
         switch model.state {
-        case .idle:
-            if model.assistantChat { return "Talking with Assistant" }
-            return model.demoMode ? "At your service (demo)" : "At your service"
+        case .idle: return model.demoMode ? "At your service (demo)" : "At your service"
         case .listening: return "Listening…"
         case .thinking: return "Thinking…"
         case .speaking: return "Speaking"
@@ -144,7 +151,7 @@ struct ContentView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 10) {
-                    ForEach(model.messages) { m in
+                    ForEach(model.messages.filter { !hiddenWhileAssistant($0) }) { m in
                         MessageBubble(message: m,
                                       assistantNote: model.assistantSendState[m.id] ?? "",
                                       onApprove: { a in Task { await model.approve(a) } },
@@ -259,8 +266,14 @@ struct ContentView: View {
     }
 
     private func openSetupIfNeeded() {
+        if model.assistantChat { return }
         if model.needsOnboarding { showOnboarding = true }
         else if !model.isConfigured { showSettings = true }
+    }
+
+    /// API-key and server-offline notes stay out of the Assistant conversation.
+    private func hiddenWhileAssistant(_ message: ChatMessage) -> Bool {
+        model.assistantChat && message.role == .system && LumenModel.providerNag(message.text)
     }
 
     private func consumeListen() {

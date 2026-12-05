@@ -146,13 +146,13 @@ final class LumenModel: ObservableObject {
         Task { await refreshStatus() }
     }
     var needsOnboarding: Bool {
-        if demoMode { return false }
+        if demoMode || assistantChat { return false }
         if linkChoice == "provider" || linkChoice == "server" || linkChoice == "custom" { return false }
         if !providerKey.isEmpty || !serverToken.isEmpty || !customProviders.isEmpty { return false }
         return true
     }
     var connected: Bool {
-        if demoMode { return true }
+        if demoMode || assistantChat { return true }
         if usesProvider { return !providerKey.isEmpty }
         if usesCustom { return activeCustom?.endpoint(for: .auto) != nil }
         return active != nil
@@ -256,7 +256,7 @@ final class LumenModel: ObservableObject {
     private func token(_ s: ServerID) -> String { _ = s; return serverToken }
     func isConfigured(_ s: ServerID) -> Bool { !token(s).isEmpty && URL(string: url(s)) != nil }
     var isConfigured: Bool {
-        if demoMode { return true }
+        if demoMode || assistantChat { return true }
         if usesProvider { return !providerKey.isEmpty }
         if usesCustom { return activeCustom?.endpoint(for: .auto) != nil }
         return ServerID.allCases.contains(where: isConfigured)
@@ -374,6 +374,11 @@ final class LumenModel: ObservableObject {
 
     func setAssistantChat(_ on: Bool) {
         assistantChat = on
+        if on {
+            if state == .offline { state = .idle }
+        } else {
+            Task { await refreshStatus() }
+        }
         refreshInboxPolling()
     }
 
@@ -658,6 +663,11 @@ final class LumenModel: ObservableObject {
 
     /// Check both connections at once and switch to whichever is online (last good one wins a tie).
     func refreshStatus() async {
+        if assistantChat {
+            active = nil; online = [:]
+            if state == .offline { state = .idle }
+            return
+        }
         if demoMode {                                      // no server in Demo Mode
             active = nil; online = [:]
             if state == .offline { state = .idle }
@@ -1003,6 +1013,15 @@ final class LumenModel: ObservableObject {
     }
 
     private func upload(_ clip: Data) async {
+        if assistantChat {
+            let heard = (await demoVoice.transcribe(clip) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !heard.isEmpty else {
+                fail("I didn't catch that. Try again a little closer.")
+                return
+            }
+            await respond(heard, speak: speakReplies)
+            return
+        }
         if demoMode { await demoUpload(clip); return }
         let heard = (await demoVoice.transcribe(clip) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !heard.isEmpty else {
@@ -1206,7 +1225,17 @@ final class LumenModel: ObservableObject {
     }
 
     func fail(_ text: String) {
+        if assistantChat && Self.providerNag(text) { return }
         messages.append(ChatMessage(role: .system, text: text))
+        if assistantChat {
+            if state == .offline { state = .idle }
+            return
+        }
         state = connected ? .idle : .offline
+    }
+
+    /// Server and API-key notices. Assistant mode does not show them.
+    static func providerNag(_ text: String) -> Bool {
+        text.contains("API key") || text.contains("Can't reach your server")
     }
 }

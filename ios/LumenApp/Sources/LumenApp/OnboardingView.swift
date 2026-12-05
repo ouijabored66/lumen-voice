@@ -10,8 +10,9 @@ struct OnboardingView: View {
     @State private var urls: [ServerID: String] = [:]
     @State private var drafts: [ServerID: String] = [:]
     @State private var busy = false
+    @State private var assistantInboxDraft = ""
 
-    private enum Choice { case provider, server, custom }
+    private enum Choice { case provider, server, custom, assistant }
 
     var body: some View {
         NavigationStack {
@@ -28,10 +29,12 @@ struct OnboardingView: View {
                         choiceButton("Use your API key", "Grok, Claude, Gemini, Groq, or OpenRouter. The key stays in the iPhone Keychain.", .provider)
                         choiceButton("Run your own server", "A URL and token from python3 desktop/server.py. The provider key stays on that computer.", .server)
                         choiceButton("Cloud / custom provider", "A local or cloud chat address. Auto tries the local URL first.", .custom)
+                        choiceButton("Connect to Assistant", "Send what you say to your Assistant. A reply inbox is optional.", .assistant)
                         ServerOSIndicators(os: model.litServerOS)
                         if choice == .provider { providerForm }
                         if choice == .server { serverForm }
                         if choice == .custom { customForm }
+                        if choice == .assistant { assistantForm }
                     }
                     .padding(22)
                 }
@@ -136,6 +139,44 @@ struct OnboardingView: View {
             }
             .disabled(busy)
         }
+    }
+
+    private var assistantForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("The reply inbox is optional. Add it if you want the Assistant's answers to show up here. You can leave it blank and add it later in Settings. No API key or server is required.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            TextField("Reply inbox URL", text: $assistantInboxDraft)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .padding(10)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            if !model.assistantInboxNote.isEmpty {
+                Text(model.assistantInboxNote)
+                    .font(.footnote)
+                    .foregroundStyle(model.assistantInboxNote == "Inbox is reachable." ? Theme.accent : Color.red)
+            }
+            Button {
+                let typed = assistantInboxDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                busy = true
+                Task {
+                    model.assistantInboxURL = typed
+                    model.setAssistantChat(true)
+                    if typed.isEmpty {
+                        model.noteInboxURL()
+                    } else {
+                        await model.testInbox()
+                    }
+                    busy = false
+                    onDone()
+                }
+            } label: {
+                HStack { Text("Continue"); Spacer(); if busy { ProgressView() } }
+            }
+            .disabled(busy)
+        }
+        .onAppear { assistantInboxDraft = model.assistantInboxURL }
     }
 
     private var customForm: some View {
