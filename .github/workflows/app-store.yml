@@ -94,7 +94,29 @@ jobs:
           test "$phone_id" = "com.ouijabored66.lumenvoice"
           test "$watch_id" = "com.ouijabored66.lumenvoice.watchkitapp"
           test "$companion" = "com.ouijabored66.lumenvoice"
-          echo "Archived $phone_id with watch $watch_id"
+          WIDGET=$(find "$APP" -name 'LumenWidgets.appex' -type d | head -1)
+          CONTROLS=$(find "$APP" -name 'LumenControls.appex' -type d | head -1)
+          FACE=$(find "$WATCH" -name 'LumenWatchFace.appex' -type d | head -1)
+          test -n "$WIDGET" && test -n "$CONTROLS" && test -n "$FACE"
+          phone_ver=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Info.plist")
+          watch_ver=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$WATCH/Info.plist")
+          widget_ver=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$WIDGET/Info.plist")
+          controls_ver=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$CONTROLS/Info.plist")
+          face_ver=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$FACE/Info.plist")
+          phone_build=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$APP/Info.plist")
+          watch_build=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$WATCH/Info.plist")
+          widget_build=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$WIDGET/Info.plist")
+          controls_build=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$CONTROLS/Info.plist")
+          face_build=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$FACE/Info.plist")
+          widget_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$WIDGET/Info.plist")
+          controls_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$CONTROLS/Info.plist")
+          face_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$FACE/Info.plist")
+          test "$widget_id" = "com.ouijabored66.lumenvoice.widgets"
+          test "$controls_id" = "com.ouijabored66.lumenvoice.controls"
+          test "$face_id" = "com.ouijabored66.lumenvoice.watchkitapp.talkface"
+          test "$phone_ver" = "1.6.4" && test "$watch_ver" = "1.6.4" && test "$widget_ver" = "1.6.4" && test "$controls_ver" = "1.6.4" && test "$face_ver" = "1.6.4"
+          test "$phone_build" = "9" && test "$watch_build" = "9" && test "$widget_build" = "9" && test "$controls_build" = "9" && test "$face_build" = "9"
+          echo "Archived $phone_id $phone_ver ($phone_build); watch, widget, controls, and face match."
 
       - name: Export and upload to TestFlight
         env:
