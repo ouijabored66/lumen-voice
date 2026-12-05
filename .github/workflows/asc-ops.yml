@@ -46,6 +46,10 @@ on:
         required: false
         default: SoundCaptions-unsigned-ipa
         type: string
+      ipa_url:
+        description: Direct URL of an unsigned IPA or zip (dev-profile fallback)
+        required: false
+        type: string
 jobs:
   ops:
     runs-on: ubuntu-latest
@@ -70,6 +74,7 @@ jobs:
           DEV_IPA_REPO: ${{ inputs.ipa_repo }}
           DEV_IPA_RUN_ID: ${{ inputs.ipa_run_id }}
           DEV_IPA_ARTIFACT: ${{ inputs.ipa_artifact }}
+          DEV_IPA_URL: ${{ inputs.ipa_url }}
         run: |
           set -euo pipefail
           cmd="${{ inputs.command }}"
