@@ -64,7 +64,7 @@ struct ContentView: View {
     private var header: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(model.assistantChat ? "Assistant" : model.assistantTitle)
+                Text(model.assistantChat ? model.agentTitle : model.assistantTitle)
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
                     .font(.system(size: 22, weight: .semibold, design: .rounded))
@@ -82,7 +82,7 @@ struct ContentView: View {
                         ServerOSIndicators(os: model.litServerOS)
                     }
                     Button { model.setAssistantChat(!model.assistantChat) } label: {
-                        ServerPill(label: "Assistant", online: model.assistantInboxOnline, inUse: model.assistantChat)
+                        ServerPill(label: model.agentTitle, online: model.assistantInboxOnline, inUse: model.assistantChat)
                     }
                     .buttonStyle(.plain)
                     .accessibilityElement(children: .ignore)
@@ -122,7 +122,7 @@ struct ContentView: View {
     }
 
     private var assistantPillLabel: String {
-        var parts = ["Assistant"]
+        var parts = [model.agentTitle]
         if model.assistantInboxOnline { parts.append("reachable") }
         if model.assistantChat { parts.append("selected") }
         return parts.joined(separator: ", ")
@@ -135,7 +135,7 @@ struct ContentView: View {
             case .thinking: return "Thinking…"
             case .speaking: return "Speaking"
             case .idle, .offline:
-                return model.assistantInboxOnline ? "Connected to Assistant" : "Assistant inbox unreachable"
+                return model.assistantInboxOnline ? "Connected to \(model.agentTitle)" : "\(model.agentTitle) inbox unreachable"
             }
         }
         switch model.state {

@@ -114,8 +114,8 @@ jobs:
           test "$widget_id" = "com.ouijabored66.lumenvoice.widgets"
           test "$controls_id" = "com.ouijabored66.lumenvoice.controls"
           test "$face_id" = "com.ouijabored66.lumenvoice.watchkitapp.talkface"
-          test "$phone_ver" = "1.6.4" && test "$watch_ver" = "1.6.4" && test "$widget_ver" = "1.6.4" && test "$controls_ver" = "1.6.4" && test "$face_ver" = "1.6.4"
-          test "$phone_build" = "9" && test "$watch_build" = "9" && test "$widget_build" = "9" && test "$controls_build" = "9" && test "$face_build" = "9"
+          test "$phone_ver" = "1.6.5" && test "$watch_ver" = "1.6.5" && test "$widget_ver" = "1.6.5" && test "$controls_ver" = "1.6.5" && test "$face_ver" = "1.6.5"
+          test "$phone_build" = "10" && test "$watch_build" = "10" && test "$widget_build" = "10" && test "$controls_build" = "10" && test "$face_build" = "10"
           echo "Archived $phone_id $phone_ver ($phone_build); watch, widget, controls, and face match."
 
       - name: Export and upload to TestFlight

@@ -142,10 +142,34 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    TextField("Webhook URL", text: $model.assistantWebhookURL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
+                    Picker("Agent", selection: $model.agentPreset) {
+                        Text("Grok Bot").tag("grok")
+                        Text("Custom").tag("custom")
+                    }
+                    if model.usesGrokAgent {
+                        TextField("Webhook URL", text: $model.assistantWebhookURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                    } else {
+                        TextField("Display name", text: $model.agentDisplayName)
+                        TextField("Webhook URL", text: $model.customWebhook)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                        TextField("Auth header name", text: $model.agentAuthHeader)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("Auth header value", text: $senderDraft)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .privacySensitive()
+                        Button("Save header") {
+                            model.saveAgentAuth(senderDraft)
+                            if !model.assistantKeySuffix.isEmpty || model.agentAuthHeader.isEmpty { senderDraft = "" }
+                        }
+                    }
+                    if model.usesGrokAgent {
                     SecureField("Sender key", text: $senderDraft)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -179,15 +203,17 @@ struct SettingsView: View {
                     if !model.assistantWebhookNote.isEmpty {
                         Text(model.assistantWebhookNote)
                             .font(.footnote)
-                            .foregroundStyle(model.assistantWebhookNote == "Connection works." || model.assistantWebhookNote == "Sender key saved." || model.assistantWebhookNote == "Checking…" ? Theme.accent : Color.red)
+                            .foregroundStyle(model.assistantWebhookNote == "Connection works." || model.assistantWebhookNote == "Sender key saved." || model.assistantWebhookNote == "Header value saved." || model.assistantWebhookNote == "Checking…" ? Theme.accent : Color.red)
+                    }
                     }
                     HStack {
-                        TextField("Reply inbox URL", text: $model.assistantInboxURL)
+                        TextField("Reply inbox URL", text: model.usesGrokAgent ? $model.assistantInboxURL : $model.customInbox)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
                             .onSubmit { Task { await model.testInbox() } }
                             .onChange(of: model.assistantInboxURL) { _, _ in model.noteInboxURL() }
+                            .onChange(of: model.customInbox) { _, _ in model.noteInboxURL() }
                         Button("Test inbox") {
                             checkingInbox = true
                             Task {
@@ -217,9 +243,9 @@ struct SettingsView: View {
                         Button("Copy") { model.copyAssistantReplyId() }
                     }
                 } header: {
-                    Text("Send to Assistant")
+                    Text("Agent")
                 } footer: {
-                    Text("Posts what you said to your Grok Bot. Leave the reply inbox empty to skip answers. A reachable inbox turns the Assistant light gold. New replies show up here as Assistant and are spoken with the iPhone voice. The sender key and reply id stay in the Keychain on this iPhone.")
+                    Text("Grok Bot keeps the webhook and sender key you already saved. Custom is any agent that accepts the same JSON. A sync reply in the POST body is spoken immediately. The inbox is optional. Keys and the reply id stay in the Keychain on this iPhone.")
                 }
 
                 Section {

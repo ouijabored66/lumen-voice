@@ -35,9 +35,40 @@ enum ProviderFailure: Error {
     case unrecognized, rejected, unreachable, empty, unknownModel
 }
 
+/// One session for provider calls. A new session per send adds a handshake.
+struct LumenHTTP {
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 45
+        config.timeoutIntervalForResource = 90
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: config)
+    }()
+}
+
+/// Speaks a sentence as soon as it is finished, not after the whole reply.
+enum SpeechCut {
+    static func takeSentence(from pending: inout String) -> String? {
+        let marks: Set<Character> = [".", "!", "?"]
+        var index = pending.startIndex
+        while index < pending.endIndex {
+            let next = pending.index(after: index)
+            if marks.contains(pending[index]), next == pending.endIndex || pending[next].isWhitespace {
+                let sentence = String(pending[...index]).trimmingCharacters(in: .whitespacesAndNewlines)
+                pending = next < pending.endIndex ? String(pending[next...]) : ""
+                pending = pending.trimmingCharacters(in: .whitespaces)
+                return sentence.isEmpty ? nil : sentence
+            }
+            index = next
+        }
+        return nil
+    }
+}
+
 /// Talks to a provider with URLSession only. The key is placed in a header for that call and nowhere else.
 struct ProviderClient {
-    static let systemPrompt = "You are Lumen, a helpful voice assistant."
+    static let systemPrompt = "You are Lumen, a helpful voice assistant. Answer in short spoken sentences."
 
     struct Turn {
         let fromMe: Bool
@@ -100,14 +131,59 @@ struct ProviderClient {
             }
         }
         if out.first?.fromMe == false { out.removeFirst() }
+        if out.count > 8 { out.removeFirst(out.count - 8) }
         return out
+    }
+
+    /// Streams when the provider speaks SSE. `onDelta` gets each new piece of text.
+    func replyStream(key: String, history: [Turn], model: String? = nil, maxTokens: Int = 400, onDelta: (String) async -> Void) async -> Result<String, ProviderFailure> {
+        guard let provider = AIProvider.detect(key) else { return .failure(.unrecognized) }
+        let turns = Self.cleaned(history)
+        guard !turns.isEmpty else { return .failure(.empty) }
+        var request = provider.chatRequest(key: key, turns: turns, model: model, maxTokens: maxTokens, stream: true)
+        request.timeoutInterval = 45
+        do {
+            let (bytes, resp) = try await LumenHTTP.session.bytes(for: request)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 401 || code == 403 { return .failure(.rejected) }
+            if code == 404 { return .failure(provider == .grok ? .unknownModel : .unreachable) }
+            guard (200...299).contains(code) else { return .failure(.unreachable) }
+            var all = ""
+            for try await line in bytes.lines {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                guard trimmed.hasPrefix("data:") else { continue }
+                let payload = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if payload == "[DONE]" { break }
+                guard let data = payload.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                let piece = Self.deltaText(obj)
+                guard !piece.isEmpty else { continue }
+                all += piece
+                await onDelta(piece)
+            }
+            let text = all.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? .failure(.empty) : .success(text)
+        } catch {
+            return .failure(.unreachable)
+        }
+    }
+
+    static func deltaText(_ obj: [String: Any]) -> String {
+        if let choices = obj["choices"] as? [[String: Any]],
+           let delta = choices.first?["delta"] as? [String: Any],
+           let text = delta["content"] as? String { return text }
+        if let delta = obj["delta"] as? [String: Any], let text = delta["text"] as? String { return text }
+        let candidates = obj["candidates"] as? [[String: Any]] ?? []
+        let content = candidates.first?["content"] as? [String: Any]
+        let parts = content?["parts"] as? [[String: Any]] ?? []
+        return parts.compactMap { $0["text"] as? String }.joined()
     }
 
     private enum HTTPResult { case success(Data, HTTPURLResponse?), failure(ProviderFailure) }
 
     private func fetch(_ request: URLRequest, notFound: ProviderFailure = .unreachable) async -> HTTPResult {
         do {
-            let (data, resp) = try await URLSession.shared.data(for: request)
+            let (data, resp) = try await LumenHTTP.session.data(for: request)
             let http = resp as? HTTPURLResponse
             let code = http?.statusCode ?? 0
             if code == 401 || code == 403 { return .failure(.rejected) }
@@ -128,12 +204,12 @@ private extension AIProvider {
         return request
     }
 
-    func chatRequest(key: String, turns: [ProviderClient.Turn], model: String? = nil, maxTokens: Int) -> URLRequest {
-        var request = URLRequest(url: chatURL, timeoutInterval: 60)
+    func chatRequest(key: String, turns: [ProviderClient.Turn], model: String? = nil, maxTokens: Int, stream: Bool = false) -> URLRequest {
+        var request = URLRequest(url: stream ? streamURL : chatURL, timeoutInterval: 45)
         request.httpMethod = "POST"
         authorize(&request, key: key)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = chatBody(turns: turns, model: resolvedModel(model), maxTokens: maxTokens)
+        request.httpBody = chatBody(turns: turns, model: resolvedModel(model), maxTokens: maxTokens, stream: stream)
         return request
     }
 
@@ -168,6 +244,13 @@ private extension AIProvider {
         }
     }
 
+    private var streamURL: URL {
+        switch self {
+        case .gemini: return URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")!
+        default: return chatURL
+        }
+    }
+
     private var chatURL: URL {
         switch self {
         case .grok: return URL(string: "https://api.x.ai/v1/chat/completions")!
@@ -188,11 +271,12 @@ private extension AIProvider {
         }
     }
 
-    private func chatBody(turns: [ProviderClient.Turn], model: String, maxTokens: Int) -> Data? {
+    private func chatBody(turns: [ProviderClient.Turn], model: String, maxTokens: Int, stream: Bool = false) -> Data? {
         switch self {
         case .claude:
-            let messages = turns.map { ["role": $0.fromMe ? "user" : "assistant", "content": $0.text] }
-            return json(["model": model, "max_tokens": maxTokens, "system": ProviderClient.systemPrompt, "messages": messages])
+            var payload: [String: Any] = ["model": model, "max_tokens": maxTokens, "system": ProviderClient.systemPrompt, "messages": turns.map { ["role": $0.fromMe ? "user" : "assistant", "content": $0.text] }]
+            if stream { payload["stream"] = true }
+            return json(payload)
         case .gemini:
             let contents = turns.map { turn -> [String: Any] in
                 ["role": turn.fromMe ? "user" : "model", "parts": [["text": turn.text]]]
@@ -205,7 +289,9 @@ private extension AIProvider {
         default:
             var messages: [[String: String]] = [["role": "system", "content": ProviderClient.systemPrompt]]
             messages += turns.map { ["role": $0.fromMe ? "user" : "assistant", "content": $0.text] }
-            return json(["model": model, "messages": messages, "max_tokens": maxTokens])
+            var payload: [String: Any] = ["model": model, "messages": messages, "max_tokens": maxTokens]
+            if stream { payload["stream"] = true }
+            return json(payload)
         }
     }
 
@@ -237,6 +323,7 @@ private extension AIProvider {
 enum AssistantWebhook {
     static let defaultURL = "https://api2.cursor.sh/automations/webhook/747cd26b-7135-506a-b220-df3ea754f4a9"
     static let keyAccount = "assistant.senderKey"
+    static let authAccount = "agent.authValue"
     static let replyAccount = "assistant.replyId"
     static let talkSource = "lumen-voice"
     static let probeSource = "probe"
@@ -255,14 +342,21 @@ enum AssistantWebhook {
         case failed(String)
     }
 
-    static func deliver(url rawURL: String, key rawKey: String, message: String, source: String, stamped: Bool, replyId: String?) async -> Outcome {
+    struct Posted {
+        var failed: String? = nil
+        var syncReply: String? = nil
+        var rows: [(id: Int, text: String)] = []
+    }
+
+    /// One contract for every agent. Grok Bot also sends its two key headers.
+    static func deliver(url rawURL: String, key rawKey: String, message: String, source: String, stamped: Bool, replyId: String?, grok: Bool, authName: String = "", authValue: String = "") async -> Posted {
         let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return .failed("Enter a sender key in Settings.") }
+        if grok && key.isEmpty { return Posted(failed: "Enter a sender key in Settings.") }
         let trimmedURL = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmedURL),
-              let scheme = url.scheme?.lowercased(), scheme == "https",
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
               url.host != nil else {
-            return .failed(trimmedURL.isEmpty ? "Enter a webhook URL in Settings." : "The webhook address needs to start with https.")
+            return Posted(failed: trimmedURL.isEmpty ? "Enter a webhook URL in Settings." : "The webhook address needs to start with http or https.")
         }
         var body: [String: String] = ["message": message, "source": source]
         if stamped {
@@ -271,27 +365,44 @@ enum AssistantWebhook {
             if !id.isEmpty { body["reply_id"] = id }
         }
         guard let data = try? JSONSerialization.data(withJSONObject: body) else {
-            return .failed("Couldn't send that message.")
+            return Posted(failed: "Couldn't send that message.")
         }
-        var request = URLRequest(url: url, timeoutInterval: 8)
+        var request = URLRequest(url: url, timeoutInterval: 30)
         request.httpMethod = "POST"
         request.httpBody = data
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue(key, forHTTPHeaderField: "X-Automation-Key")
+        if grok && !key.isEmpty {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            request.setValue(key, forHTTPHeaderField: "X-Automation-Key")
+        }
+        let header = authName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = authValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !grok && !header.isEmpty && !secret.isEmpty {
+            request.setValue(secret, forHTTPHeaderField: header)
+        }
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await LumenHTTP.session.data(for: request)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if (200...299).contains(code) { return .sent }
-            if code == 401 || code == 403 { return .failed("That sender key was rejected.") }
-            return .failed("The webhook returned \(code).")
+            if (200...299).contains(code) {
+                let parsed = sync(from: data)
+                return Posted(failed: nil, syncReply: parsed.reply, rows: parsed.rows)
+            }
+            if code == 401 || code == 403 { return Posted(failed: "That key was rejected.") }
+            return Posted(failed: "The webhook returned \(code).")
         } catch {
-            return .failed("Couldn't reach the webhook.")
+            return Posted(failed: "Couldn't reach the webhook.")
         }
     }
 
+    static func sync(from data: Data) -> (reply: String?, rows: [(id: Int, text: String)]) {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return (nil, []) }
+        let reply = (obj["reply"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rows = replies(from: data)
+        return ((reply?.isEmpty == false) ? reply : nil, rows)
+    }
+
     /// `{inbox}/replies/{replyId}?after={lastSeen}`. No key is attached; the id is the secret.
-    static func repliesURL(inbox raw: String, replyId: String, after: Int) -> URL? {
+    static func repliesURL(inbox raw: String, replyId: String, after: Int, wait: Int = 0) -> URL? {
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while trimmed.hasSuffix("/") { trimmed.removeLast() }
         guard !trimmed.isEmpty,
@@ -304,35 +415,82 @@ enum AssistantWebhook {
         else { parts.path += "/replies/\(id)" }
         var items = parts.queryItems ?? []
         items.append(URLQueryItem(name: "after", value: String(max(0, after))))
+        if wait > 0 { items.append(URLQueryItem(name: "wait", value: String(wait))) }
         parts.queryItems = items
         return parts.url
     }
 
     enum InboxFetch {
-        case online([(id: Int, text: String)])
+        case online([(id: Int, text: String)], held: Bool)
         case offline(String)
     }
 
-    /// GET the inbox. A 2xx body that parses as JSON counts as reachable.
-    static func fetchReplies(inbox: String, replyId: String, after: Int) async -> InboxFetch {
+    /// 2xx on /health or the base URL. A 404 on the base still counts if /replies answers.
+    static func reach(_ inbox: String, replyId: String, after: Int) async -> InboxFetch {
         let trimmed = inbox.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return .offline("Enter a reply inbox URL.") }
-        guard let url = repliesURL(inbox: trimmed, replyId: replyId, after: after) else {
-            return .offline("The inbox address needs to start with http or https.")
-        }
-        var request = URLRequest(url: url, timeoutInterval: 10)
+        if await status(join(trimmed, "health")) == .up { return .online([], held: false) }
+        let base = await status(root(trimmed))
+        if base == .up { return .online([], held: false) }
+        let replies = await fetchReplies(inbox: trimmed, replyId: replyId, after: after, wait: 0)
+        if case .online = replies { return replies }
+        if base == .missing { return replies }
+        return replies
+    }
+
+    private enum Probe { case up, missing, down }
+
+    private static func status(_ url: URL?) async -> Probe {
+        guard let url else { return .down }
+        var request = URLRequest(url: url, timeoutInterval: 8)
         request.httpMethod = "GET"
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (_, response) = try await LumenHTTP.session.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if (200...299).contains(code) { return .up }
+            if code == 404 { return .missing }
+            return .down
+        } catch {
+            return .down
+        }
+    }
+
+    static func fetchReplies(inbox: String, replyId: String, after: Int, wait: Int) async -> InboxFetch {
+        let trimmed = inbox.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .offline("Enter a reply inbox URL.") }
+        guard let url = repliesURL(inbox: trimmed, replyId: replyId, after: after, wait: wait) else {
+            return .offline("The inbox address needs to start with http or https.")
+        }
+        var request = URLRequest(url: url, timeoutInterval: wait > 0 ? TimeInterval(wait + 5) : 10)
+        request.httpMethod = "GET"
+        let started = Date()
+        do {
+            let (data, response) = try await LumenHTTP.session.data(for: request)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard (200...299).contains(code) else { return .offline("The inbox returned \(code).") }
             guard (try? JSONSerialization.jsonObject(with: data)) != nil else {
                 return .offline("The inbox didn't return JSON.")
             }
-            return .online(replies(from: data))
+            let rows = replies(from: data)
+            let held = wait > 0 && Date().timeIntervalSince(started) >= 8
+            return .online(rows, held: held || !rows.isEmpty)
         } catch {
             return .offline("Couldn't reach the inbox.")
         }
+    }
+
+    static func root(_ raw: String) -> URL? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        guard let url = URL(string: trimmed), url.host != nil else { return nil }
+        return url
+    }
+
+    static func join(_ raw: String, _ path: String) -> URL? {
+        guard let base = root(raw) else { return nil }
+        var text = base.absoluteString
+        if !text.hasSuffix("/") { text += "/" }
+        return URL(string: text + path)
     }
 
     static func replies(from data: Data) -> [(id: Int, text: String)] {

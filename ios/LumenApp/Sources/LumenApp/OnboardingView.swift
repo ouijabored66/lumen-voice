@@ -29,7 +29,7 @@ struct OnboardingView: View {
                         choiceButton("Use your API key", "Grok, Claude, Gemini, Groq, or OpenRouter. The key stays in the iPhone Keychain.", .provider)
                         choiceButton("Run your own server", "A URL and token from python3 desktop/server.py. The provider key stays on that computer.", .server)
                         choiceButton("Cloud / custom provider", "A local or cloud chat address. Auto tries the local URL first.", .custom)
-                        choiceButton("Connect to Assistant", "Send what you say to your Assistant. A reply inbox is optional.", .assistant)
+                        choiceButton("Connect an agent", "Grok Bot, or any webhook that speaks the same JSON. A reply inbox is optional.", .assistant)
                         ServerOSIndicators(os: model.litServerOS)
                         if choice == .provider { providerForm }
                         if choice == .server { serverForm }
@@ -143,9 +143,26 @@ struct OnboardingView: View {
 
     private var assistantForm: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("The reply inbox is optional. Add it if you want the Assistant's answers to show up here. You can leave it blank and add it later in Settings. No API key or server is required.")
+            Picker("Agent", selection: $model.agentPreset) {
+                Text("Grok Bot").tag("grok")
+                Text("Custom").tag("custom")
+            }
+            Text(model.usesGrokAgent
+                 ? "Grok Bot uses the webhook and sender key. The reply inbox is optional. No model API key is required for this choice."
+                 : "Custom posts the same JSON to your webhook. If the POST body contains reply, Lumen speaks it and the inbox can stay empty.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+            if !model.usesGrokAgent {
+                TextField("Display name", text: $model.agentDisplayName)
+                    .padding(10)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                TextField("Webhook URL", text: $model.customWebhook)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .padding(10)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
             TextField("Reply inbox URL", text: $assistantInboxDraft)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -161,7 +178,8 @@ struct OnboardingView: View {
                 let typed = assistantInboxDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                 busy = true
                 Task {
-                    model.assistantInboxURL = typed
+                    if model.usesGrokAgent { model.assistantInboxURL = typed }
+                    else { model.customInbox = typed }
                     model.setAssistantChat(true)
                     if typed.isEmpty {
                         model.noteInboxURL()
@@ -176,7 +194,7 @@ struct OnboardingView: View {
             }
             .disabled(busy)
         }
-        .onAppear { assistantInboxDraft = model.assistantInboxURL }
+        .onAppear { assistantInboxDraft = model.activeInbox }
     }
 
     private var customForm: some View {
